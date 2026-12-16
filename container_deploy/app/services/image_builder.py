@@ -237,12 +237,36 @@ class ImageBuilder:
         try:
             # 1. Clone repository (depth=1 for minimal transfer)
             logger.info(f"Cloning {repo_url} (branch: {branch}) into {build_dir}")
-            clone_cmd = ["git", "clone", "--depth", "1", "--branch", branch, repo_url, build_dir]
+            clone_cmd = ["git", "clone", "--depth", "1", "--branch", branch, "--", repo_url, build_dir]
             code, out = await self._run_command(
                 clone_cmd, cwd=self.workspace_root, timeout=120, on_output=on_output
             )
             if code != 0:
                 raise ImageBuilderException(f"Git clone failed: {out.strip()}")
+
+            if commit_sha and commit_sha != "HEAD":
+                revision = f"{commit_sha}^{{commit}}"
+                verify = ["git", "rev-parse", "--verify", "--end-of-options", revision]
+                code, out = await self._run_command(verify, cwd=build_dir)
+                if code != 0:
+                    # The branch can advance between resolving and building.
+                    # Full hashes can be fetched directly from a shallow clone.
+                    fetch = ["git", "fetch", "--depth", "1", "--", "origin", commit_sha]
+                    if len(commit_sha) < 40:
+                        fetch = ["git", "fetch", "--unshallow", "origin"]
+                    code, out = await self._run_command(
+                        fetch, cwd=build_dir, timeout=120, on_output=on_output
+                    )
+                    if code != 0:
+                        raise ImageBuilderException(f"Git fetch for recorded commit failed: {out.strip()}")
+                    code, out = await self._run_command(verify, cwd=build_dir)
+                if code != 0:
+                    raise ImageBuilderException(f"Recorded commit does not resolve: {out.strip()}")
+                code, out = await self._run_command(
+                    ["git", "checkout", "--detach", out.strip()], cwd=build_dir
+                )
+                if code != 0:
+                    raise ImageBuilderException(f"Git checkout for recorded commit failed: {out.strip()}")
 
             target_context = os.path.join(build_dir, root_dir) if root_dir and root_dir != "." else build_dir
             if not os.path.exists(target_context):

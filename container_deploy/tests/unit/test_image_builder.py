@@ -1,6 +1,50 @@
 import os
+import subprocess
 import pytest
 from app.services.image_builder import ImageBuilder, ImageBuilderException
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revision", ["recorded", "HEAD", "missing"])
+async def test_build_uses_requested_revision_after_branch_advances(tmp_path, revision):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args, cwd=repo):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Shipyard tests")
+    git("config", "user.email", "tests@example.invalid")
+    (repo / "Dockerfile").write_text("FROM scratch\n")
+    git("add", "Dockerfile")
+    git("commit", "-m", "deployment was requested at this revision")
+    recorded = git("rev-parse", "HEAD")
+    (repo / "new-file").write_text("added after the deployment was queued")
+    git("add", "new-file")
+    git("commit", "-m", "advance branch")
+    latest = git("rev-parse", "HEAD")
+
+    builder = ImageBuilder(str(tmp_path / "work"))
+    run_command = builder._run_command
+    built = []
+
+    async def capture_build(cmd, cwd, **kwargs):
+        if cmd[:2] == ["docker", "build"]:
+            built.append(git("rev-parse", "HEAD", cwd=cwd))
+            return 0, ""
+        return await run_command(cmd, cwd=cwd, **kwargs)
+
+    builder._run_command = capture_build
+    commit = {"recorded": recorded, "HEAD": "HEAD", "missing": "0" * 40}[revision]
+    build = builder.build("dep_revision", repo.as_uri(), "main", commit, ".", None, None, None, "test:local")
+    if revision == "missing":
+        with pytest.raises(ImageBuilderException, match="recorded commit"):
+            await build
+        assert built == []
+    else:
+        await build
+        assert built == [recorded if revision == "recorded" else latest]
 
 def test_generate_synthetic_dockerfile():
     builder = ImageBuilder(workspace_root="/tmp/test-shipyard-workspaces")
