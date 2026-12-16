@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { fileURLToPath } from 'node:url';
 import { createShipyardClient } from '../src/client.js';
 import { createShipyardMcpServer } from '../src/server.js';
 
@@ -127,4 +129,41 @@ test('MCP server exposes unified tools, resources, prompts, and executes tool ca
 
   await mcpClient.close();
   await mcpServer.close();
+});
+
+test('Cloudflare catalog tool starts and returns the control-plane response', async () => {
+  const catalog = { services: [{ kind: 'r2' }] };
+  const server = createShipyardMcpServer(createShipyardClient({
+    baseUrl: 'http://localhost:3001',
+    token: 'test-token',
+    fetchImpl: mockFetch({
+      'GET /api/v1/cloudflare/catalog': () => ({ body: catalog }),
+    }),
+  }));
+  const client = new Client({ name: 'cloudflare-test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const result = await client.callTool({ name: 'list_cloudflare_catalog', arguments: {} });
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(JSON.parse(result.content[0].text), catalog);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('the stdio entry point starts and exposes Cloudflare tools', async () => {
+  const client = new Client({ name: 'stdio-test-client', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('../src/index.js', import.meta.url))],
+  });
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    assert.ok(tools.some(({ name }) => name === 'list_cloudflare_catalog'));
+  } finally {
+    await client.close();
+  }
 });
