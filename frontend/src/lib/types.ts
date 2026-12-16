@@ -302,17 +302,25 @@ export type AgentThread = {
 }
 
 /** The transcript as the server reconstructs it from the LangGraph checkpoint. */
+export type AgentDeployment = {
+  deploymentId: string
+  name: string
+  status: string
+}
+
 export type AgentThreadState = {
   threadId: string
   projectId: string | null
   title: string | null
   messages: { role: 'you' | 'agent'; text: string }[]
+  pendingDeployments?: AgentDeployment[]
   /**
    * The plan this thread is paused on, if any. Reopening a thread that was left
    * mid-approval has to show the card again — otherwise the conversation ends
    * on a proposal with no way to accept it.
    */
   pending: {
+    id: string
     type?: string
     summary: string
     lines: string[]

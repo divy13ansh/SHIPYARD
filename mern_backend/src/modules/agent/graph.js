@@ -1,17 +1,15 @@
 // The harness graph.
 //
-//   agent ──tool_calls──▶ tools ──▶ extractPlan ──plan?──▶ review ══interrupt══▶ apply ──┐
-//     ▲                     │                            │                              │
-//     └─────────────────────┴── no plan ────────────────┘◀── declined ── rejected ◀─────┘
+//   agent → tools → extractPlan → review (interrupt) → apply or reject
+//                  ↳ read result → agent
 //
 // Two properties matter more than the shape:
 //
 //   1. Nothing mutates before `apply`. `review` interrupts, and LangGraph re-runs
 //      a node from its first line when it resumes — so `review` must stay free of
 //      side effects. It only describes the plan and reads the decision back.
-//   2. The checkpointer is Postgres, so a pending approval survives a restart.
-//      A deploy approved on a laptop and resumed after a crash still runs once.
-import { AIMessage, SystemMessage } from '@langchain/core/messages';
+//   2. The Postgres checkpointer preserves pending approvals and the conversation.
+import { AIMessage, HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { AzureChatOpenAI, ChatOpenAI } from '@langchain/openai';
 import {
   Annotation, Command, END, START, StateGraph, interrupt, messagesStateReducer,
@@ -20,9 +18,11 @@ import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres';
 import { ToolNode } from '@langchain/langgraph/prebuilt';
 import { env } from '../../config/env.js';
 import { buildTools } from './tools.js';
-import { applyOps, describeOps, opsNeedAttention, orderOps, validateOps } from './ops.js';
+import { applyOps, describeOps, OP_KINDS, opsNeedAttention, orderOps, validateOps } from './ops.js';
 import { systemPrompt } from './prompt.js';
+import { verifyDeploymentPlan } from './planning.js';
 import { agentLog, logFailure, since } from './log.js';
+import { textOf } from './stream.js';
 import { describeAgentError, describeKeyShape, fingerprint, looksLikeResourceKey } from './errors.js';
 
 const AgentState = Annotation.Root({
@@ -35,7 +35,20 @@ const AgentState = Annotation.Root({
   decision: Annotation(),
   // What actually happened, after approval.
   results: Annotation(),
+  deploymentContinuation: Annotation(),
+  setupNodes: Annotation(),
 });
+
+function isUserRequest(message) {
+  return message.getType?.() === 'human' && !message.additional_kwargs?.shipyardHistory;
+}
+
+function requestedDeployment(messages) {
+  const request = messages.findLast(isUserRequest);
+  const text = textOf(request).replace(/https?:\/\/\S+/g, ' ');
+  return /\b(?:re)?deploy\b|\b(?:ship|host|publish)\b|\b(?:go|get(?: it| this)?|make (?:it|this)|take (?:it|this)) live\b/i.test(text)
+    && !/\b(?:do not|don['’]t|never)\s+(?:\w+\s+)?(?:re)?deploy\b/i.test(text);
+}
 
 /* -------------------------------------------------------------- checkpointer */
 
@@ -202,24 +215,30 @@ function modelFor(tools) {
  * an MCP server or a database.
  */
 export function makeGraphWith({
-  tools, llm: injectedLlm = null, executor = applyOps, onProjectCreated = null,
+  tools = [], toolsForProject = async () => tools,
+  llm: injectedLlm = null, executor = applyOps, onProjectCreated = null,
+  verifyPlan = async ({ ops }) => ({ ops, errors: [] }),
 }) {
-  const llm = injectedLlm ?? modelFor(tools);
-  const toolNode = new ToolNode(tools);
+  const models = new Map();
 
   /** Reason, and either answer or ask for tools. */
   const agent = async (state) => {
+    const scope = state.projectId ?? null;
+    const activeTools = await toolsForProject(scope);
     // Only propose_plan and detect_commands avoid the MCP dependency: with no MCP
     // read tool the model has no view of the canvas, and the prompt has to say so
     // or it invents service names.
-    const readTools = tools.filter((t) => t.name !== 'propose_plan' && t.name !== 'detect_commands');
-    const messages = state.messages.some((m) => m.getType?.() === 'system')
-      ? state.messages
-      : [
-          new SystemMessage(systemPrompt(state.projectId, { blind: readTools.length === 0 })),
-          ...state.messages,
-        ];
-    const response = await llm.invoke(messages);
+    const readTools = activeTools.filter((t) => t.name !== 'propose_plan' && t.name !== 'detect_commands');
+    const requestIndex = state.messages.findLastIndex(isUserRequest);
+    const messages = [
+      new SystemMessage(systemPrompt(scope, {
+        blind: readTools.length === 0,
+        continuingDeployment: Boolean(state.deploymentContinuation),
+      })),
+      ...state.messages.filter((message, index) => index >= requestIndex || !message.additional_kwargs?.shipyardPlanFeedback),
+    ];
+    if (!models.has(scope)) models.set(scope, injectedLlm ?? modelFor(activeTools));
+    const response = await models.get(scope).invoke(messages);
     return { messages: [response] };
   };
 
@@ -230,30 +249,58 @@ export function makeGraphWith({
    * recovered from the message rather than written by the tool — which keeps
    * this node the only place state.plan is set.
    */
-  const extractPlan = async (state) => {
-    const last = [...state.messages].reverse()
-      .find((m) => m.getType?.() === 'tool' && m.name === 'propose_plan');
-    if (!last) return {};
+  const extractPlan = async (state, config) => {
+    let last;
+    for (const message of [...state.messages].reverse()) {
+      if (message.getType?.() !== 'tool') break;
+      if (message.name === 'propose_plan') {
+        last = message;
+        break;
+      }
+    }
+    if (!last) return { plan: null };
 
     let parsed;
-    try { parsed = JSON.parse(typeof last.content === 'string' ? last.content : JSON.stringify(last.content)); } catch { return {}; }
-    const { ops, errors } = validateOps(parsed?.ops);
+    try { parsed = JSON.parse(typeof last.content === 'string' ? last.content : JSON.stringify(last.content)); } catch { return { plan: null }; }
+    let { ops, errors } = validateOps(parsed?.ops);
+    if (state.deploymentContinuation && ops.length) {
+      if (ops.some((op) => op.op === 'create_project' || (
+        op.op === 'add_node' && state.setupNodes?.includes(op.name.toLowerCase())
+      ))) {
+        errors.push('Setup already ran. Reuse the project and services created in this request.');
+      }
+      if (!ops.some((op) => op.op === 'deploy') && (
+        state.deploymentContinuation >= 2 || !ops.some((op) => op.op === 'add_node')
+      )) {
+        errors.push('Propose the remaining deployment, or ask for the specific missing input.');
+      }
+    }
+
+    if (errors.length === 0 && ops.some((op) => op.op === 'deploy')) {
+      ({ ops, errors } = await verifyPlan({ ops, projectId: state.projectId ?? null, userId: config.configurable?.userId }));
+    }
 
     if (errors.length > 0) {
       // Hand the validation errors back to the model instead of the user: it can
       // fix its own plan, and a malformed op is not something to approve.
       return {
-        messages: [new SystemMessage(
-          `Your plan was rejected before approval for these reasons:\n- ${errors.join('\n- ')}\n`
-          + 'Call propose_plan again with a corrected plan. Allowed ops: ' + Object.keys({ add_node: 1, add_edge: 1, update_service: 1, set_env_var: 1, deploy: 1 }).join(', ') + '.',
-        )],
+        messages: [new SystemMessage({
+          content: `Your plan was rejected before approval for these reasons:\n- ${errors.join('\n- ')}\n`
+            + `Correct the plan or ask for the missing information. Allowed ops: ${OP_KINDS.join(', ')}.`,
+          additional_kwargs: { shipyardPlanFeedback: true },
+        })],
+        plan: null,
       };
     }
-    if (ops.length === 0) return {};
+    if (ops.length === 0) return { plan: null };
     // Reorder before showing the diff, so the order the user approves is the
     // order it will run in.
     const ordered = orderOps(ops);
-    const plan = { summary: parsed.summary ?? 'Plan', ops: ordered, lines: describeOps(ordered), needsAttention: opsNeedAttention(ordered) };
+    const deployments = ordered.filter((op) => op.op === 'deploy');
+    const summary = deployments.length
+      ? `${deployments.length === ordered.length ? 'Deploy' : 'Apply the changes and deploy'} ${[...new Set(deployments.map((op) => op.service))].join(', ')}`
+      : parsed.summary ?? 'Plan';
+    const plan = { summary, ops: ordered, lines: describeOps(ordered), needsAttention: opsNeedAttention(ordered) };
     agentLog.info('plan.proposed', { ops: ops.length, attention: plan.needsAttention, kinds: ops.map((o) => o.op) });
     return { plan };
   };
@@ -273,12 +320,37 @@ export function makeGraphWith({
     });
     const approved = decision?.approved === true;
     agentLog.info('plan.decided', { approved, note: decision?.note ?? undefined });
-    return { decision: { approved, note: decision?.note ?? null } };
+    const planText = [`Proposed plan · ${state.plan.summary}`, ...state.plan.lines.map((line) => `• ${line}`)].join('\n');
+    const choiceText = (approved ? 'Accepted the plan.' : 'Declined the plan.')
+      + (decision?.note ? `\n${decision.note}` : '');
+    return {
+      decision: { approved, note: decision?.note ?? null },
+      messages: [
+        new AIMessage({ content: planText, additional_kwargs: { shipyardHistory: true } }),
+        new HumanMessage({ content: choiceText, additional_kwargs: { shipyardHistory: true } }),
+      ],
+    };
   };
 
   /** The only node that changes anything. Runs once, after approval. */
   const apply = async (state, config) => {
     const startedApply = Date.now();
+    const userId = config.configurable?.userId;
+    let ops = state.plan.ops;
+    if (ops.some((op) => op.op === 'deploy')) {
+      const verified = await verifyPlan({ ops, projectId: state.projectId ?? null, userId });
+      if (verified.errors.length) {
+        const detail = verified.errors.join('\n');
+        return {
+          results: [{ op: 'preflight', ok: false, detail }],
+          plan: null,
+          deploymentContinuation: 0,
+          setupNodes: [],
+          messages: [outcomeMessage(`Deployment verification failed. The plan made no changes.\n${detail}`)],
+        };
+      }
+      ops = verified.ops;
+    }
     // A global thread has no project until a plan creates one. Capturing it here
     // does two things: the thread row gets bound (via the callback, so the next
     // turn is scoped without the user repeating themselves), and graph state is
@@ -286,9 +358,10 @@ export function makeGraphWith({
     // later turn — target it.
     let createdProjectId = null;
     const results = await executor({
-      ops: state.plan.ops,
+      ops,
       projectId: state.projectId ?? null,
-      userId: config.configurable?.userId,
+      userId,
+      onDeploymentStatus: (status) => config.writer?.(status),
       onProjectCreated: async (id) => {
         createdProjectId = id;
         // Best-effort: the project exists either way, and failing the apply over
@@ -300,37 +373,47 @@ export function makeGraphWith({
     });
     const ok = results.filter((r) => r.ok).length;
     const failed = results.filter((r) => !r.ok);
+    const setupOnly = state.plan.ops.some((op) => ['create_project', 'add_node', 'update_service'].includes(op.op))
+      && !state.plan.ops.some((op) => op.op === 'deploy');
+    const continueDeployment = results.length > 0 && failed.length === 0 && setupOnly
+      && Boolean(createdProjectId ?? state.projectId)
+      && (state.deploymentContinuation ?? 0) < 2
+      && requestedDeployment(state.messages);
     agentLog.info('plan.applied', { ok, failed: failed.length, ms: since(startedApply) });
     for (const r of failed) agentLog.error('op.failed', { op: r.op, code: r.code, detail: r.detail });
     return {
       results,
       plan: null,
+      deploymentContinuation: continueDeployment ? (state.deploymentContinuation ?? 0) + 1 : 0,
+      setupNodes: continueDeployment ? [
+        ...(state.setupNodes ?? []),
+        ...state.plan.ops.filter((op) => op.op === 'add_node').map((op) => op.name.toLowerCase()),
+      ] : [],
       ...(createdProjectId ? { projectId: createdProjectId } : {}),
-      messages: [new SystemMessage(
-        `Applied ${ok} of ${results.length} approved operations:\n`
-        + results.map((r) => `${r.ok ? 'OK' : 'FAILED'} — ${r.detail}`).join('\n')
-        + (failed.length ? '\nReport the failure plainly and suggest the fix; do not retry automatically.' : '')
-        + '\nSummarise this for the user in one short paragraph.',
-      )],
+      messages: [outcomeMessage(results.length
+        ? results.map((r) => `${r.skipped ? 'Skipped' : r.pending ? 'Pending' : r.ok ? 'Done' : 'Failed'} — ${r.detail}`).join('\n')
+        : 'There were no operations to apply.', results.flatMap((r) => r.deployment ? [r.deployment] : []))],
     };
   };
 
-  const rejected = async (state) => ({
+  const rejected = async () => ({
     plan: null,
-    messages: [new SystemMessage(
-      'The user declined this plan and nothing was applied. '
-      + `Ask what to change, or propose a different plan.${state.decision?.note ? ` Their note: ${state.decision.note}` : ''}`,
-    )],
+    messages: [outcomeMessage('Tell me what you’d like to change.')],
   });
 
   return new StateGraph(AgentState)
+    .addNode('startRequest', async () => ({ deploymentContinuation: 0, setupNodes: [] }))
     .addNode('agent', agent)
-    .addNode('tools', toolNode)
+    .addNode('tools', async (state, config) => {
+      const toolNode = new ToolNode(await toolsForProject(state.projectId ?? null));
+      return toolNode.invoke(state, config);
+    })
     .addNode('extractPlan', extractPlan)
     .addNode('review', review)
     .addNode('apply', apply)
     .addNode('rejected', rejected)
-    .addEdge(START, 'agent')
+    .addEdge(START, 'startRequest')
+    .addEdge('startRequest', 'agent')
     // Answer directly, or go run tools.
     .addConditionalEdges('agent', (state) => {
       const last = state.messages.at(-1);
@@ -345,8 +428,12 @@ export function makeGraphWith({
     .addConditionalEdges('review', (state) => (state.decision?.approved ? 'apply' : 'rejected'), {
       apply: 'apply', rejected: 'rejected',
     })
-    .addEdge('apply', 'agent')
-    .addEdge('rejected', 'agent');
+    .addConditionalEdges('apply', (state) => (state.deploymentContinuation ? 'agent' : END), { agent: 'agent', [END]: END })
+    .addEdge('rejected', END);
+}
+
+function outcomeMessage(content, pendingDeployments = []) {
+  return new AIMessage({ content, additional_kwargs: { shipyardOutcome: true, pendingDeployments } });
 }
 
 /* ------------------------------------------------------------------ runs */
@@ -366,15 +453,20 @@ export async function* runTurn({ threadId, userId, projectId, input, onProjectCr
   // in one place rather than escaping as a bare stack trace.
   const started = Date.now();
   const stats = { nodes: 0, toolCalls: 0, tokensIn: 0, tokensOut: 0, paused: false };
-  let dispose = async () => {};
+  const toolsets = new Map();
 
   try {
-    const built = await buildTools({ userId, projectId });
-    dispose = built.dispose;
+    const resuming = input instanceof Command;
+    // Discover read tools only when planning. A follow-up after project setup
+    // uses the newly bound scope, including for detect_commands.
+    const toolsForProject = async (scope) => {
+      if (!toolsets.has(scope)) toolsets.set(scope, await buildTools({ userId, projectId: scope }));
+      return toolsets.get(scope).tools;
+    };
     // `onProjectCreated` is closed over by the graph rather than passed through
     // `configurable`: everything in configurable ends up alongside the
     // checkpoint, and a function has no business being serialized with it.
-    const graph = makeGraphWith({ tools: built.tools, onProjectCreated })
+    const graph = makeGraphWith({ toolsForProject, onProjectCreated, verifyPlan: verifyDeploymentPlan })
       .compile({ checkpointer: await getSaver() });
     // A fresh turn must carry projectId INTO state, or `apply` would execute the
     // approved ops against an undefined project. A resume replays from the
@@ -384,11 +476,11 @@ export async function* runTurn({ threadId, userId, projectId, input, onProjectCr
     // `projectId` may be null — that is the global agent before it has created
     // or been told a project. `applyOps` pre-flights for that case rather than
     // letting it reach a URL.
-    const startInput = input instanceof Command ? input : { ...input, projectId: projectId ?? null };
+    const startInput = resuming ? input : { ...input, projectId: projectId ?? null };
     agentLog.info('turn.start', {
       thread: threadId,
       project: projectId,
-      resumed: input instanceof Command,
+      resumed: resuming,
       messageChars: input?.messages?.[0]?.content?.length ?? null,
     });
 
@@ -400,7 +492,7 @@ export async function* runTurn({ threadId, userId, projectId, input, onProjectCr
       // The agent needs room for read → propose → approve → apply → summarise,
       // but not unlimited room: a loop should fail loudly, not bill quietly.
       recursionLimit: 40,
-      streamMode: ['updates', 'messages'],
+      streamMode: ['updates', 'messages', 'custom'],
     });
 
     for await (const chunk of stream) {
@@ -435,18 +527,18 @@ export async function* runTurn({ threadId, userId, projectId, input, onProjectCr
     logFailure('turn.failed', described, { thread: threadId, ...stats, ms: since(started) });
     throw err;
   } finally {
-    await dispose();
+    await Promise.all([...toolsets.values()].map((built) => built.dispose()));
   }
 }
 
 /** Resume a paused thread with the user's decision. */
-export async function* resumeTurn({ threadId, userId, projectId, decision, onProjectCreated = null }) {
+export async function* resumeTurn({ threadId, userId, projectId, planId, decision, onProjectCreated = null }) {
   // `onProjectCreated` matters more here than in runTurn: the `apply` node only
   // runs on a resume, so this is the turn in which create_project actually
   // executes. Dropping the callback here would leave a global thread unbound
   // from the project it just made.
   yield* runTurn({
-    threadId, userId, projectId, onProjectCreated, input: new Command({ resume: decision }),
+    threadId, userId, projectId, onProjectCreated, input: new Command({ resume: { [planId]: decision } }),
   });
 }
 
@@ -471,10 +563,12 @@ export async function getThreadState(threadId) {
     .compile({ checkpointer: saver });
   const snapshot = await graph.getState({ configurable: { thread_id: threadId } });
 
-  const messages = (snapshot?.values?.messages ?? [])
+  const history = snapshot?.values?.messages ?? [];
+  const messages = history
     .map((m) => {
       const type = m.getType?.() ?? m._getType?.();
       if (type !== 'human' && type !== 'ai') return null;
+      if (m.tool_calls?.length) return null;
       // An AI message that only carries tool calls has no text to show.
       const text = typeof m.content === 'string'
         ? m.content
@@ -491,7 +585,8 @@ export async function getThreadState(threadId) {
 
   return {
     messages,
+    pendingDeployments: history.flatMap((message) => message.additional_kwargs?.pendingDeployments ?? []),
     projectId: snapshot?.values?.projectId ?? null,
-    pending: interrupt?.value ?? null,
+    pending: interrupt?.value ? { ...interrupt.value, id: interrupt.id } : null,
   };
 }

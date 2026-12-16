@@ -20,6 +20,10 @@ import jwt from 'jsonwebtoken';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { env } from '../../config/env.js';
+import { detectRepository } from '../detect/service.js';
+import { listProjects } from '../projects/repository.js';
+import { listServices } from '../services/repository.js';
+import { findCanvasProject } from './planning.js';
 import {
   OP_KINDS, projectIdOf, projectNameOf, resolveServiceRef, serviceIdOf, serviceNameOf,
 } from './ops.js';
@@ -77,6 +81,35 @@ export function selectReadTools(discovered) {
 
 const MCP_ENTRY = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../mcp_server/src/index.js');
 
+export function makeCanvasReadTools({ userId, projectId }, {
+  projectsFor = listProjects, servicesFor = listServices,
+} = {}) {
+  return [
+    tool(async () => {
+      const projects = await projectsFor(userId);
+      return JSON.stringify({ projects });
+    }, {
+      name: 'list_projects',
+      description: 'List the projects owned by the current user.',
+      schema: z.object({}),
+    }),
+    tool(async ({ projectId: ref }) => {
+      let scope = projectId;
+      if (ref && ref !== projectId) {
+        const projects = await projectsFor(userId);
+        scope = projectIdOf(findCanvasProject(projects, ref));
+      }
+      if (!scope) return JSON.stringify({ error: 'Select a project by its exact name or id. Use list_projects to find it.' });
+      const services = await servicesFor(userId, scope);
+      return JSON.stringify({ services });
+    }, {
+      name: 'list_services',
+      description: 'List services in the current project or an owned project by name or ID, including their configured branches.',
+      schema: z.object({ projectId: z.string().optional() }),
+    }),
+  ];
+}
+
 /** A bearer the spawned MCP server uses to call back into this API as the user. */
 function mintMcpToken(userId) {
   return jwt.sign({ uid: String(userId), scope: 'agent' }, env.JWT_SECRET, { expiresIn: '15m' });
@@ -128,8 +161,7 @@ export async function buildTools({ userId, projectId }) {
     discovered = await client.listTools();
     agentLog.debug('mcp.discovered', { count: discovered.length, ms: since(started) });
   } catch (err) {
-    // The harness degrades to "propose only" rather than answering 500: a user
-    // can still get a plan, they just cannot have the current state read for them.
+    // Local canvas reads remain available if MCP discovery fails.
     agentLog.warn('mcp.unavailable', {
       transport: env.MCP_URL ? 'http' : 'stdio',
       target: env.MCP_URL ?? MCP_ENTRY,
@@ -148,19 +180,21 @@ export async function buildTools({ userId, projectId }) {
     }
   }
 
-  const readTools = discovered.filter((t) => READ_TOOLS.has(bareToolName(t.name)));
+  const canvasTools = makeCanvasReadTools({ userId, projectId });
+  const localNames = new Set(canvasTools.map((t) => t.name));
+  const readTools = [
+    ...canvasTools,
+    ...selectReadTools(discovered).kept.filter((t) => !localNames.has(bareToolName(t.name))),
+  ];
   const proposePlan = makeProposePlanTool();
   const detectCommands = makeDetectCommandsTool({ userId, projectId });
   const dropped = discovered.filter((t) => !READ_TOOLS.has(bareToolName(t.name))).map((t) => t.name);
 
-  if (discovered.length > 0 && readTools.length === 0) {
-    agentLog.warn('mcp.allowlist-empty', { discovered: discovered.length });
-  }
   agentLog.info('tools.ready', {
     total: readTools.length + 2,
     read: readTools.length,
     withheld: dropped.length,
-    degraded: readTools.length === 0,
+    degraded: discovered.length === 0,
   });
   agentLog.debug('tools.detail', { read: readTools.map((t) => t.name), withheld: dropped });
 
@@ -188,12 +222,34 @@ export async function buildTools({ userId, projectId }) {
  * detection and the update_service op that follows it cannot disagree about
  * which project they meant.
  */
-export function makeDetectCommandsTool({ userId, projectId }) {
+export function makeDetectCommandsTool({ userId, projectId, detectRepo = detectRepository }) {
   const token = mintMcpToken(userId);
   const base = `http://127.0.0.1:${env.PORT}`;
   const headers = { Authorization: `Bearer ${token}` };
 
-  return tool(async ({ service, rootDirectory, project }) => {
+  const describeDetection = (detection) => {
+    const patch = {};
+    for (const key of ['installCommand', 'buildCommand', 'startCommand', 'preDeployCommand']) {
+      const value = detection.commands?.[key];
+      if (value) patch[key] = value;
+    }
+    for (const key of ['outputDirectory', 'framework']) {
+      if (detection[key]) patch[key] = detection[key];
+    }
+    return JSON.stringify({ ...detection, suggestedPatch: patch });
+  };
+
+  return tool(async ({ service, repository, rootDirectory, project, branch }) => {
+    if (Boolean(service) === Boolean(repository)) {
+      return JSON.stringify({ error: 'Pass either a service name or a GitHub repository.' });
+    }
+    if (repository) {
+      try {
+        return describeDetection(await detectRepo({ userId, repository, branch, rootDirectory }));
+      } catch (error) {
+        return JSON.stringify({ error: error.message ?? 'Could not inspect the GitHub repository.' });
+      }
+    }
     let pid = projectId ?? null;
 
     if (project) {
@@ -232,7 +288,10 @@ export function makeDetectCommandsTool({ userId, projectId }) {
       });
     }
 
-    const query = rootDirectory ? `?rootDirectory=${encodeURIComponent(rootDirectory)}` : '';
+    const params = new URLSearchParams();
+    if (rootDirectory) params.set('rootDirectory', rootDirectory);
+    if (branch) params.set('branch', branch);
+    const query = params.size ? `?${params}` : '';
     const res = await fetch(
       `${base}/api/v1/projects/${pid}/services/${serviceIdOf(target)}/detect${query}`,
       { headers },
@@ -255,31 +314,19 @@ export function makeDetectCommandsTool({ userId, projectId }) {
       confidence: detection.confidence ?? null,
     });
 
-    // The detector reports `commands: { installCommand, buildCommand, … }`, while
-    // update_service takes those fields flat. Flattening it here means the model
-    // copies one object across instead of re-naming three keys, which is exactly
-    // where a helpful answer turns into a wrong PATCH.
-    const patch = {};
-    for (const key of ['installCommand', 'buildCommand', 'startCommand']) {
-      const value = detection.commands?.[key];
-      if (value) patch[key] = value;
-    }
-    for (const key of ['outputDirectory', 'framework']) {
-      const value = detection[key];
-      if (value) patch[key] = value;
-    }
-
-    return JSON.stringify({ ...detection, suggestedPatch: patch });
+    return describeDetection(detection);
   }, {
     name: 'detect_commands',
     description:
-      'Work out the install, build and start commands for one service by reading its repository. '
+      'Work out the install, build and start commands for a GitHub repository or an existing service. '
       + 'Read-only: it writes nothing. Use it instead of guessing, because it reads the lockfile and '
       + 'framework config and so knows whether this repository wants bun, pnpm, yarn or npm. '
       + 'Pass rootDirectory to inspect a subdirectory of a monorepo. '
       + 'Pass project when this conversation is not already inside one.',
     schema: z.object({
-      service: z.string().min(1).max(64).describe('Service name or id, from list_services.'),
+      service: z.string().min(1).max(64).optional().describe('Service name or id, from list_services.'),
+      repository: z.string().min(1).max(255).optional().describe('GitHub URL or owner/repo to inspect before creating a service.'),
+      branch: z.string().min(1).max(255).optional().describe('Defaults to the service branch or the repository default.'),
       rootDirectory: z.string().max(255).optional()
         .describe('Subdirectory to inspect, e.g. apps/web. Defaults to the service\'s stored root directory.'),
       project: z.string().max(64).optional()

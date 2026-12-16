@@ -14,9 +14,11 @@
 // `add_edge` overwrites the variable it writes, exactly as dragging an edge does.
 import { z } from 'zod';
 import jwt from 'jsonwebtoken';
+import { setTimeout as wait } from 'node:timers/promises';
 import { env } from '../../config/env.js';
 import { agentLog } from './log.js';
 import { since } from './log.js';
+import { RUNTIMES } from '../render/config.js';
 
 const serviceType = z.enum(['frontend', 'backend', 'database', 'resource']);
 
@@ -102,11 +104,13 @@ export const OP_SCHEMAS = {
       branch: z.string().max(255).optional(),
       rootDirectory: z.string().max(255).optional(),
       buildCommand: z.string().max(2000).nullable().optional(),
+      preDeployCommand: z.string().max(512).nullable().optional(),
       startCommand: z.string().max(2000).nullable().optional(),
       // Expressed as intent rather than as a raw config object: PATCH replaces
       // service_config wholesale, so sending one would erase the node's canvas
       // position and every other setting already stored in it.
       deployTarget: z.string().max(32).optional(),
+      renderRuntime: z.enum(RUNTIMES).optional(),
       // Provider build settings, stored under serviceConfig[provider]. The install
       // command is the difference between a green and a red deploy whenever a
       // repository has peer-dependency conflicts that npm refuses to resolve.
@@ -181,7 +185,11 @@ export function describeOps(ops) {
       case 'add_edge': return `Wire ${o.from} → ${o.to}${o.varName ? ` as ${o.varName}` : ''}${where}`;
       case 'update_service': return `Update ${o.service} (${Object.keys(o.patch).join(', ')})`
         + (o.patch.deployTarget ? `, deploy on ${o.patch.deployTarget}` : '')
+        + (o.patch.renderRuntime ? `, Render runtime ${o.patch.renderRuntime}` : '')
         + (o.patch.installCommand ? `, install with “${o.patch.installCommand}”` : '')
+        + (o.patch.buildCommand ? `, build with “${o.patch.buildCommand}”` : '')
+        + (o.patch.preDeployCommand ? `, run “${o.patch.preDeployCommand}” before deploy` : '')
+        + (o.patch.startCommand ? `, start with “${o.patch.startCommand}”` : '')
         + where;
       case 'set_env_var': return `Set ${o.key} on ${o.service}${where}`;
       case 'deploy': return `Deploy ${o.service}${o.branch ? ` from ${o.branch}` : ''}${where}`;
@@ -297,14 +305,17 @@ export const projectNameOf = (p) => String(p?.projectName ?? p?.name ?? '');
  * re-approve, so the walk below is a pre-flight: it fails the whole plan with a
  * message the model can act on, having changed nothing.
  */
-export async function applyOps({ ops, projectId, userId, onProjectCreated = null }) {
-  const token = mintAgentToken(userId);
+export async function applyOps({
+  ops, projectId, userId, onProjectCreated = null, onDeploymentStatus = null,
+  deploymentWaitMs = 180_000, deploymentPollMs = 4_000,
+}) {
   const base = `http://127.0.0.1:${env.PORT}`;
 
-  async function call(method, path, body) {
+  async function call(method, path, body, timeoutMs = 30_000) {
     const res = await fetch(`${base}${path}`, {
       method,
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${mintAgentToken(userId)}`, 'Content-Type': 'application/json' },
+      ...(method === 'GET' ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();
@@ -411,7 +422,57 @@ export async function applyOps({ ops, projectId, userId, onProjectCreated = null
   };
 
   const results = [];
-  const ranIn = new Set();
+  const pendingDeploys = new Set();
+  const deferredConsumers = new Set();
+  let monitorDeadline;
+
+  async function trackDeployment(initial, name) {
+    const id = initial.id ?? initial.deploymentId;
+    if (!id) throw Object.assign(new Error(`${name}: the deploy request returned no deployment ID.`), { code: 'DEPLOYMENT_ID_MISSING' });
+    const path = `/api/v1/deployments/${encodeURIComponent(id)}`;
+    monitorDeadline ??= Date.now() + deploymentWaitMs;
+    let state = initial;
+    let lastStatus;
+    let checkError;
+    const terminal = () => ['healthy', 'failed', 'cancelled', 'rolled_back'].includes(state.status);
+    for (;;) {
+      if (state.status !== lastStatus) {
+        onDeploymentStatus?.({ type: 'deployment_status', deploymentId: id, name, status: state.status ?? 'queued' });
+        lastStatus = state.status;
+      }
+      if (terminal() || Date.now() >= monitorDeadline) break;
+      await wait(Math.min(deploymentPollMs, Math.max(0, monitorDeadline - Date.now())));
+      const remaining = monitorDeadline - Date.now();
+      if (remaining <= 0) break;
+      try {
+        const result = await call('GET', path, undefined, Math.min(30_000, remaining));
+        if (!result?.deployment?.status) throw new Error('Missing deployment status');
+        state = result.deployment;
+        checkError = null;
+      } catch (err) {
+        checkError = err.message;
+      }
+    }
+    if (state.status === 'healthy') {
+      const url = /^https?:\/\//i.test(state.url ?? '') ? ` at ${state.url}` : '';
+      return { ok: true, detail: `${name} is healthy${url} (${id}).` };
+    }
+    if (terminal()) {
+      const error = state.errorMessage ? ` ${String(state.errorMessage).slice(0, 700)}` : '';
+      return { ok: false, code: 'DEPLOYMENT_UNSUCCESSFUL', detail: `${name} deployment ${id} ${state.status}.${error} See deployment logs in the service panel.` };
+    }
+    const deployment = { deploymentId: id, name, status: state.status ?? 'queued' };
+    onDeploymentStatus?.({ type: 'deployment_status', ...deployment, followup: true });
+    return {
+      ok: true,
+      pending: true,
+      deployment,
+      detail: checkError
+        ? `${name} deployment ${id} was submitted, but its current status could not be verified. Last status: ${state.status ?? 'queued'}.`
+        : `${name} deployment ${id} is still ${state.status ?? 'queued'}. Check its deployment status for the final result.`,
+    };
+  }
+
   for (const [i, op] of ordered.entries()) {
     const startedOp = Date.now();
     try {
@@ -446,14 +507,32 @@ export async function applyOps({ ops, projectId, userId, onProjectCreated = null
         // `/api/v1/projects/null/...`.
         throw Object.assign(new Error('no project in scope for this op'), { code: 'PROJECT_NOT_RESOLVED' });
       }
-      ranIn.add(pid);
-
       if (op.op === 'add_node') {
         const project = await loadProject(pid);
+        const repository = op.repository ?? repositoryFrom(project?.githubUrl);
+        const existing = (await loadServices(pid)).find((service) => svcName(service).toLowerCase() === op.name.toLowerCase());
+        if (existing) {
+          const stored = existing.serviceConfig ?? {};
+          const settingsMatch = [
+            [op.target, stored.provider ?? stored.deployTarget],
+            [op.branch, existing.branch ?? 'main'],
+            [op.rootDirectory, existing.rootDirectory ?? '.'],
+            [op.preset, stored.preset],
+            [op.canvas?.x, stored.canvas?.x],
+            [op.canvas?.y, stored.canvas?.y],
+          ].every(([requested, current]) => requested === undefined || requested === current);
+          if (existing.serviceType !== op.serviceType
+            || normalizeGithubUrl(existing.repository).toLowerCase() !== normalizeGithubUrl(repository).toLowerCase()
+            || !settingsMatch) {
+            throw Object.assign(new Error(`${svcName(existing)} already exists with different settings. Update the existing service instead.`), { code: 'SERVICE_NAME_CONFLICT' });
+          }
+          results.push({ op: op.op, ok: true, detail: `Reused existing service ${svcName(existing)} (${svcId(existing)}).`, serviceId: svcId(existing) });
+          continue;
+        }
         const created = await call('POST', `/api/v1/projects/${pid}/services`, {
           name: op.name,
           serviceType: op.serviceType,
-          repository: op.repository ?? repositoryFrom(project?.githubUrl),
+          repository,
           branch: op.branch ?? 'main',
           rootDirectory: op.rootDirectory ?? '.',
           serviceConfig: {
@@ -489,6 +568,11 @@ export async function applyOps({ ops, projectId, userId, onProjectCreated = null
             { code: 'SERVICE_NOT_FOUND' },
           );
         }
+        if (pendingDeploys.has(svcId(provider))) {
+          deferredConsumers.add(svcId(target));
+          results.push({ op: op.op, ok: false, skipped: true, detail: `Link to ${svcName(target)} deferred while ${svcName(provider)} deploys.` });
+          continue;
+        }
         const link = await call('POST', `/api/v1/projects/${pid}/services/${svcId(target)}/links`, {
           providerServiceId: svcId(provider),
           ...(op.varName ? { varName: op.varName } : {}),
@@ -514,8 +598,13 @@ export async function applyOps({ ops, projectId, userId, onProjectCreated = null
         for (const key of ['installCommand', 'outputDirectory', 'framework']) {
           if (patch[key] !== undefined) { providerCfg[key] = patch[key]; delete patch[key]; }
         }
+        const provider = serviceConfig?.provider ?? stored.provider ?? stored.deployTarget ?? 'vercel';
+        if (patch.renderRuntime) {
+          if (provider !== 'render') throw new Error('renderRuntime requires the Render deploy target.');
+          providerCfg.runtime = patch.renderRuntime;
+          delete patch.renderRuntime;
+        }
         if (Object.keys(providerCfg).length > 0) {
-          const provider = serviceConfig?.deployTarget ?? stored.deployTarget ?? stored.provider ?? 'vercel';
           const baseCfg = serviceConfig ?? stored;
           // A native provider key (e.g. `vercel`) unless the target names none.
           serviceConfig = { ...baseCfg, [provider]: { ...baseCfg[provider], ...providerCfg } };
@@ -523,6 +612,7 @@ export async function applyOps({ ops, projectId, userId, onProjectCreated = null
 
         if (serviceConfig) patch.serviceConfig = serviceConfig;
         await call('PATCH', `/api/v1/projects/${pid}/services/${svcId(target)}`, patch);
+        servicesCache.delete(pid);
         results.push({
           op: op.op,
           ok: true,
@@ -543,9 +633,15 @@ export async function applyOps({ ops, projectId, userId, onProjectCreated = null
       }
 
       if (op.op === 'deploy') {
+        if (deferredConsumers.has(svcId(target))) {
+          results.push({ op: op.op, ok: false, skipped: true, detail: `${svcName(target)} deployment deferred while its link is pending.` });
+          continue;
+        }
         const dep = await call('POST', `/api/v1/projects/${pid}/services/${svcId(target)}/deployments`, op.branch ? { branch: op.branch } : {});
-        const d = dep.deployment ?? dep;
-        results.push({ op: op.op, ok: true, detail: `${svcName(target)} deploying (${d.deploymentId ?? 'queued'}, ${d.status ?? 'queued'})`, serviceId: svcId(target) });
+        const result = await trackDeployment(dep.deployment ?? dep, svcName(target));
+        if (!result.ok) throw Object.assign(new Error(result.detail), { code: result.code });
+        if (result.pending) pendingDeploys.add(svcId(target));
+        results.push({ op: op.op, ...result, serviceId: svcId(target) });
         continue;
       }
 

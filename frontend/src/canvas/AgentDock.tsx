@@ -9,7 +9,9 @@
 // API so what you see is what was written.
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Spinner } from '../components/ui'
+import AgentDeployments from '../components/AgentDeployments'
 import { streamAgent, type PlanProposal } from '../lib/agentStream'
+import type { AgentDeployment } from '../lib/types'
 import { api } from '../api'
 
 interface Turn {
@@ -22,7 +24,7 @@ const cls = {
   panel: 'pointer-events-auto flex w-[min(400px,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-lg',
   head: 'flex items-center gap-2 border-b border-line px-3.5 py-2.5',
   body: 'min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3',
-  you: 'ml-auto max-w-[85%] rounded-lg rounded-br-sm bg-brand-fg px-2.5 py-1.5 text-[12.5px] text-brand',
+  you: 'ml-auto max-w-[85%] whitespace-pre-wrap rounded-lg rounded-br-sm bg-brand-fg px-2.5 py-1.5 text-[12.5px] text-brand',
   agent: 'max-w-full whitespace-pre-wrap text-[12.5px] leading-relaxed text-ink',
   meta: 'font-mono text-[10px] uppercase tracking-[0.16em] text-muted',
 }
@@ -41,6 +43,8 @@ export default function AgentDock({
   const [busy, setBusy] = useState(false)
   const [draft, setDraft] = useState('')
   const [plan, setPlan] = useState<PlanProposal | null>(null)
+  const [deploymentProgress, setDeploymentProgress] = useState('')
+  const [tracked, setTracked] = useState<Record<string, AgentDeployment>>({})
   const [note, setNote] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [unavailable, setUnavailable] = useState(false)
@@ -64,10 +68,11 @@ export default function AgentDock({
   }, [turns, draft, plan])
 
   const handlers = useCallback((onFinish?: () => void) => {
-    const pushTurn = (text: string) => {
+    const pushHistory = (entry: Omit<Turn, 'id'>) => {
       const id = nextId.current++
-      setTurns((t) => [...t, { id, role: 'agent', text }])
+      setTurns((t) => [...t, { id, ...entry }])
     }
+    const pushTurn = (text: string) => pushHistory({ role: 'agent', text })
     const clearDraft = () => {
       draftRef.current = ''
       setDraft('')
@@ -78,7 +83,12 @@ export default function AgentDock({
         draftRef.current += text
         setDraft(draftRef.current)
       },
-      onTool: (e: { name: string }) => pushTurn(`· ${e.name}`),
+      onOutcome: pushTurn,
+      onHistory: pushHistory,
+      onDeployment: (deployment: AgentDeployment & { followup?: boolean }) => {
+        setDeploymentProgress(`${deployment.name} · ${deployment.status.replaceAll('_', ' ')}`)
+        if (deployment.followup) setTracked((current) => ({ ...current, [deployment.deploymentId]: deployment }))
+      },
       onInterrupt: (p: PlanProposal) => {
         // The plan replaces whatever was streamed; keeping the draft would leave
         // the preamble above the approval card for a turn that never finished.
@@ -101,6 +111,7 @@ export default function AgentDock({
 
   const run = useCallback(async (work: (signal: AbortSignal) => Promise<void>) => {
     setBusy(true)
+    setDeploymentProgress('')
     setError(null)
     abort.current = new AbortController()
     try { await work(abort.current.signal) } finally { setBusy(false) }
@@ -134,23 +145,21 @@ export default function AgentDock({
   }, [input, busy, projectId, run, handlers])
 
   const decide = useCallback(async (approved: boolean) => {
-    if (!threadId.current || busy) return
-    const decided = plan
-    setPlan(null)
-    setNote('')
-    const label = approved ? 'Accepted the plan.' : 'Declined the plan.'
-    setTurns((t) => [...t, { id: nextId.current++, role: 'you', text: label }])
+    if (!threadId.current || !plan || busy) return
 
     await run(async (signal) => {
       await streamAgent(
         `/api/v1/agent/threads/${threadId.current}/resume`,
-        { approved, note: note.trim() || undefined },
-        handlers(() => {
-          // Only an accepted plan changed the graph, and only the canvas can say
-          // what it looks like now — so re-read the project rather than patching
-          // local state from the plan.
-          if (approved && decided) void onApplied?.()
-        }),
+        { planId: plan.id, approved, note: note.trim() || undefined },
+        {
+          onMeta: () => {
+            setPlan(null)
+            setNote('')
+          },
+          ...handlers(() => {
+            if (approved) void onApplied?.()
+          }),
+        },
         signal,
       )
     })
@@ -180,7 +189,7 @@ export default function AgentDock({
           <span className={cls.meta}>· proposes, you approve</span>
           <button
             type="button"
-            onClick={() => { abort.current?.abort(); setOpen(false) }}
+            onClick={() => setOpen(false)}
             className="ml-auto rounded px-1.5 text-[11px] text-muted transition hover:text-ink"
             aria-label="Close agent panel"
           >
@@ -200,9 +209,10 @@ export default function AgentDock({
           {draft && <div className={cls.agent}>{draft}</div>}
           {busy && !draft && (
             <div className="inline-flex items-center gap-2 text-[11.5px] text-muted">
-              <Spinner className="size-3" /> working
+              <Spinner className="size-3" /> {deploymentProgress || 'working'}
             </div>
           )}
+          <AgentDeployments deployments={tracked} />
 
           {plan && (
             <div className="rounded-lg border border-accent/40 bg-accent/5 p-2.5">

@@ -3,8 +3,9 @@ import { Link } from 'react-router-dom'
 import { api } from '../api'
 import { TopBar } from '../components/TopBar'
 import { Spinner } from '../components/ui'
+import AgentDeployments from '../components/AgentDeployments'
 import { PlusIcon, TrashIcon } from '../components/icons'
-import { errMessage, type AgentThread, type User } from '../lib/types'
+import { errMessage, type AgentDeployment, type AgentThread, type User } from '../lib/types'
 import { streamAgent, type PlanProposal } from '../lib/agentStream'
 
 /**
@@ -65,6 +66,8 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
   const [input, setInput] = useState('')
   const [draft, setDraft] = useState('')
   const [plan, setPlan] = useState<PlanProposal | null>(null)
+  const [deploymentProgress, setDeploymentProgress] = useState('')
+  const [tracked, setTracked] = useState<Record<string, AgentDeployment>>({})
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [loadingThread, setLoadingThread] = useState(false)
@@ -80,6 +83,7 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
   // update, and React invokes updaters twice to surface impurity — so every
   // reply appeared twice. Reading a ref keeps the update sequence pure.
   const draftRef = useRef('')
+  const threadLoad = useRef(0)
 
   useEffect(() => () => abort.current?.abort(), [])
   useEffect(() => {
@@ -102,7 +106,11 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
   /* ------------------------------------------------------------ stream glue */
 
   const handlers = useCallback((onFinish?: () => void) => {
-    const pushTurn = (text: string) => setTurns((t) => [...t, { id: nextId.current++, role: 'agent', text }])
+    const pushHistory = (entry: Omit<Turn, 'id'>) => {
+      const id = nextId.current++
+      setTurns((t) => [...t, { id, ...entry }])
+    }
+    const pushTurn = (text: string) => pushHistory({ role: 'agent', text })
     const clearDraft = () => { draftRef.current = ''; setDraft('') }
 
     return {
@@ -110,9 +118,15 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
         draftRef.current += text
         setDraft(draftRef.current)
       },
+      onOutcome: pushTurn,
+      onHistory: pushHistory,
       // Tool calls are shown as a transient line rather than a transcript entry:
       // "· list_services" is useful while you wait and clutter afterwards.
       onTool: (e: { name: string }) => setTools((t) => (t.includes(e.name) ? t : [...t, e.name])),
+      onDeployment: (deployment: AgentDeployment & { followup?: boolean }) => {
+        setDeploymentProgress(`${deployment.name} · ${deployment.status.replaceAll('_', ' ')}`)
+        if (deployment.followup) setTracked((current) => ({ ...current, [deployment.deploymentId]: deployment }))
+      },
       onInterrupt: (p: PlanProposal) => {
         // The plan replaces whatever was streamed; keeping the draft would leave
         // a half-sentence preamble above the approval card.
@@ -137,16 +151,25 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
 
   const run = useCallback(async (work: (signal: AbortSignal) => Promise<void>) => {
     setBusy(true)
+    setDeploymentProgress('')
     setError(null)
-    abort.current = new AbortController()
-    try { await work(abort.current.signal) } finally { setBusy(false) }
+    const controller = new AbortController()
+    abort.current = controller
+    try { await work(controller.signal) } finally {
+      if (abort.current === controller) setBusy(false)
+    }
   }, [])
 
   /* ----------------------------------------------------------- thread moves */
 
   const newChat = useCallback(() => {
+    threadLoad.current++
     abort.current?.abort()
+    abort.current = null
+    setBusy(false)
+    setLoadingThread(false)
     setActiveId(null)
+    setTracked({})
     setActiveProject(null)
     setTurns([])
     setPlan(null)
@@ -158,8 +181,12 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
   }, [])
 
   const openThread = useCallback(async (threadId: string) => {
+    const loadId = ++threadLoad.current
     abort.current?.abort()
+    abort.current = null
+    setBusy(false)
     setActiveId(threadId)
+    setTracked({})
     setPlan(null)
     setNote('')
     setDraft('')
@@ -169,17 +196,20 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
     setLoadingThread(true)
     try {
       const state = await api.agentMessages(threadId)
+      if (loadId !== threadLoad.current) return
       setTurns(state.messages.map((m) => ({ id: nextId.current++, role: m.role, text: m.text })))
+      setTracked(Object.fromEntries((state.pendingDeployments ?? []).map((deployment) => [deployment.deploymentId, deployment])))
       // A thread left mid-approval reopens on its card, so it can still be
       // accepted — otherwise the conversation dead-ends on a proposal.
       if (state.pending) setPlan(state.pending as PlanProposal)
       const row = threads.find((t) => t.threadId === threadId)
       setActiveProject(state.projectId ? { id: state.projectId, name: row?.projectName ?? null } : null)
     } catch (e) {
+      if (loadId !== threadLoad.current) return
       setTurns([])
       setError(errMessage(e, 'Could not load that conversation'))
     } finally {
-      setLoadingThread(false)
+      if (loadId === threadLoad.current) setLoadingThread(false)
     }
   }, [threads])
 
@@ -227,33 +257,30 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
   }, [input, busy, activeId, run, handlers, loadThreads])
 
   const decide = useCallback(async (approved: boolean) => {
-    if (!activeId || busy) return
-    setPlan(null)
-    setNote('')
-    setTurns((t) => [...t, {
-      id: nextId.current++,
-      role: 'you',
-      text: approved ? 'Accepted the plan.' : 'Declined the plan.',
-    }])
+    if (!activeId || !plan || busy) return
 
     await run(async (signal) => {
       await streamAgent(
         `/api/v1/agent/threads/${activeId}/resume`,
-        { approved, note: note.trim() || undefined },
-        handlers(async () => {
-          // An approved plan may have created a project and bound this thread to
-          // it, which only the server knows — so re-read the list and pick the
-          // binding up from there rather than guessing from the ops.
-          await loadThreads()
-          try {
-            const state = await api.agentMessages(activeId)
-            if (state.projectId) setActiveProject((p) => p ?? { id: state.projectId!, name: null })
-          } catch { /* the transcript is already on screen */ }
-        }),
+        { planId: plan.id, approved, note: note.trim() || undefined },
+        {
+          onMeta: () => {
+            setPlan(null)
+            setNote('')
+          },
+          ...handlers(async () => {
+            await loadThreads()
+            if (signal.aborted) return
+            try {
+              const state = await api.agentMessages(activeId)
+              if (!signal.aborted && state.projectId) setActiveProject((p) => p ?? { id: state.projectId!, name: null })
+            } catch { /* the transcript is already on screen */ }
+          }),
+        },
         signal,
       )
     })
-  }, [activeId, busy, note, run, handlers, loadThreads])
+  }, [activeId, busy, note, plan, run, handlers, loadThreads])
 
   const composerDisabled = busy || unavailable || !!plan
 
@@ -400,9 +427,10 @@ export default function Agent({ user, onLogout }: { user: User; onLogout: () => 
                   {busy && !draft && !plan && (
                     <div className="flex items-center gap-2 text-[12px] text-muted">
                       <Spinner className="size-3.5" />
-                      {tools.length > 0 ? `reading — ${tools.join(', ')}` : 'thinking'}
+                      {deploymentProgress || (tools.length > 0 ? `reading — ${tools.join(', ')}` : 'working')}
                     </div>
                   )}
+                  <AgentDeployments deployments={tracked} />
 
                   {plan && (
                     <div className="rounded-xl border border-accent/40 bg-accent-soft/40 p-3.5">

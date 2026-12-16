@@ -127,6 +127,30 @@ async function withApi(routes, run) {
 const project = 'prj_test';
 const listKey = `GET /api/v1/projects/${project}/services`;
 
+test('detect_commands can inspect a repo before any project or service exists', async () => {
+  await withApi({}, async (calls) => {
+    const repository = 'https://github.com/example/Mime_ai.git';
+    const tool = makeDetectCommandsTool({
+      userId: 'usr_test',
+      projectId: null,
+      detectRepo: async (args) => {
+        assert.deepEqual(args, { userId: 'usr_test', repository, branch: undefined, rootDirectory: undefined });
+        return {
+          branch: 'develop', rootDirectory: '.',
+          commands: { installCommand: 'pip install -r requirements.txt', preDeployCommand: 'python manage.py migrate' },
+        };
+      },
+    });
+    const result = JSON.parse(await tool.invoke({ repository }));
+    assert.equal(result.branch, 'develop');
+    assert.deepEqual(result.suggestedPatch, {
+      installCommand: 'pip install -r requirements.txt',
+      preDeployCommand: 'python manage.py migrate',
+    });
+    assert.deepEqual(calls, []);
+  });
+});
+
 test('detect_commands resolves a service by name and returns the detection', async () => {
   await withApi({
     [listKey]: { services: SERVICES },

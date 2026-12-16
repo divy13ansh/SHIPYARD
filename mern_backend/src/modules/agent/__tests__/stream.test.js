@@ -62,7 +62,7 @@ test('tool calls surface as tool events, before any text', () => {
 test('an interrupt becomes an interrupt event carrying the plan', () => {
   const plan = { type: 'plan_approval', summary: 's', lines: ['Create node'], ops: [], needsAttention: false }
   const events = collect(['updates', { __interrupt__: [{ id: 'i1', value: plan }] }])
-  assert.deepEqual(events, [{ event: 'interrupt', data: plan }])
+  assert.deepEqual(events, [{ event: 'interrupt', data: { ...plan, id: 'i1' } }])
 })
 
 test('node updates become node events', () => {

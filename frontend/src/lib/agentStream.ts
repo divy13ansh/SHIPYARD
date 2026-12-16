@@ -5,12 +5,14 @@
 // reads the response body directly. The event vocabulary matches
 // `mern_backend/src/modules/agent/routes.js` exactly.
 import { backendUrl, CREDENTIALS } from './backend'
+import type { AgentDeployment } from './types'
 
 export type AgentEventName =
-  | 'meta' | 'token' | 'node' | 'tool' | 'interrupt' | 'done' | 'error'
+  | 'meta' | 'token' | 'history' | 'outcome' | 'node' | 'tool' | 'interrupt' | 'deployment' | 'done' | 'error'
 
 export interface PlanProposal {
   type: 'plan_approval'
+  id: string
   summary: string
   lines: string[]
   ops: unknown[]
@@ -21,9 +23,12 @@ export interface AgentHandlers {
   /** `projectId` is null on a global thread that has not been bound to one yet. */
   onMeta?: (e: { threadId: string; projectId: string | null }) => void
   onToken?: (text: string) => void
+  onOutcome?: (text: string) => void
+  onHistory?: (entry: { role: 'you' | 'agent'; text: string }) => void
   onNode?: (name: string) => void
   onTool?: (e: { name: string; status: string }) => void
   onInterrupt?: (plan: PlanProposal) => void
+  onDeployment?: (deployment: AgentDeployment & { followup?: boolean }) => void
   onDone?: () => void
   onError?: (e: { code: string; message: string }) => void
 }
@@ -71,6 +76,12 @@ export async function streamAgent(
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let finished = false
+  const streamHandlers: AgentHandlers = {
+    ...handlers,
+    onDone: () => { finished = true; handlers.onDone?.() },
+    onError: (error) => { finished = true; handlers.onError?.(error) },
+  }
 
   try {
     for (;;) {
@@ -84,8 +95,11 @@ export async function streamAgent(
       while ((sep = buffer.indexOf('\n\n')) !== -1) {
         const frame = buffer.slice(0, sep)
         buffer = buffer.slice(sep + 2)
-        dispatch(frame, handlers)
+        dispatch(frame, streamHandlers)
       }
+    }
+    if (!finished && !signal?.aborted) {
+      handlers.onError?.({ code: 'STREAM', message: 'The connection closed before the agent finished. Reopen the thread for the latest state.' })
     }
   } catch (err) {
     if ((err as Error)?.name !== 'AbortError') {
@@ -111,9 +125,12 @@ function dispatch(frame: string, handlers: AgentHandlers) {
   switch (event) {
     case 'meta': return handlers.onMeta?.(parsed as never)
     case 'token': return handlers.onToken?.((parsed as { text: string }).text)
+    case 'outcome': return handlers.onOutcome?.((parsed as { text: string }).text)
+    case 'history': return handlers.onHistory?.(parsed as never)
     case 'node': return handlers.onNode?.((parsed as { name: string }).name)
     case 'tool': return handlers.onTool?.(parsed as never)
     case 'interrupt': return handlers.onInterrupt?.(parsed as PlanProposal)
+    case 'deployment': return handlers.onDeployment?.(parsed as never)
     case 'done': return handlers.onDone?.()
     case 'error': return handlers.onError?.(parsed as never)
     default: return

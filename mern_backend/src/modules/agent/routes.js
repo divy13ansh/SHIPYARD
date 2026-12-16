@@ -36,6 +36,7 @@ import { describeAgentError } from './errors.js';
 import { HumanMessage } from '@langchain/core/messages';
 
 const router = express.Router();
+const runningThreads = new Set();
 
 // `projectId` optional: absent means a global thread, not a bad request.
 const createSchema = z.object({
@@ -44,6 +45,7 @@ const createSchema = z.object({
 }).strict();
 const messageSchema = z.object({ text: z.string().min(1).max(8000) }).strict();
 const resumeSchema = z.object({
+  planId: z.string().min(1).max(255),
   approved: z.boolean(),
   note: z.string().max(2000).optional(),
 }).strict();
@@ -80,31 +82,44 @@ function openStream(res) {
   return { send, close };
 }
 
-async function pipe(res, req, iterator, meta = null) {
+async function pipe(res, iterator, meta) {
   const { send, close } = openStream(res);
   // Per-stream state, so tool announcements are not repeated across chunks but
   // are fresh for the next turn.
   const state = { announced: new Set() };
-  if (meta) send('meta', { ...meta, startedAt: new Date().toISOString() });
-  let aborted = false;
-  req.on('close', () => { aborted = true; });
+  send('meta', { ...meta, startedAt: new Date().toISOString() });
+  const connected = () => !res.destroyed && !res.writableEnded;
+  res.once('close', close);
 
   try {
     for await (const chunk of iterator) {
-      if (aborted) break;
-      forwardChunk(send, chunk, state);
+      // An approved turn still needs to finish and checkpoint if the tab closes.
+      if (connected()) forwardChunk(send, chunk, state);
     }
-    if (!aborted) send('done', { ok: true });
+    if (connected()) send('done', { ok: true });
   } catch (err) {
     // Mid-stream failures cannot change the status code — the 200 is long gone —
     // so the error travels as an event and the client decides what to show.
     // `err.described` is set by runTurn, which already logged it with the model
     // config in scope; decoding again here would print the same failure twice.
     const described = err?.described ?? describeAgentError(err);
-    send('error', { code: described.code, message: described.message, hint: described.hint ?? null });
+    if (connected()) send('error', { code: described.code, message: described.message, hint: described.hint ?? null });
   } finally {
     close();
     res.end();
+  }
+}
+
+async function withThreadTurn(threadId, res, run) {
+  if (runningThreads.has(threadId)) {
+    res.status(409).json({ error: { code: 'THREAD_BUSY', message: 'This thread already has a turn in progress.' } });
+    return;
+  }
+  runningThreads.add(threadId);
+  try {
+    await run(await getThreadState(threadId));
+  } finally {
+    runningThreads.delete(threadId);
   }
 }
 
@@ -171,6 +186,7 @@ router.get('/threads/:threadId/messages', requireAuth, asyncHandler(async (req, 
     projectId: thread.project_id ?? state.projectId ?? null,
     title: thread.title,
     messages: state.messages,
+    pendingDeployments: state.pendingDeployments,
     // Non-null when the thread is paused at an approval.
     pending: state.pending,
   });
@@ -197,17 +213,22 @@ router.post('/threads/:threadId/message', requireAuth, requireAgent, asyncHandle
     return res.status(404).json({ error: { code: 'THREAD_NOT_FOUND', message: 'No such thread' } });
   }
 
-  // Name the thread from its first message, so the sidebar reads as a list of
-  // questions rather than of ids. A no-op once titled.
-  await titleThread(thread.thread_id, body.text);
-  await touchThread(thread.thread_id);
-  await pipe(res, req, runTurn({
-    threadId: thread.thread_id,
-    userId: req.userId,
-    projectId: thread.project_id ?? null,
-    input: { messages: [new HumanMessage(body.text)] },
-    onProjectCreated: (projectId) => bindThreadProject(thread.thread_id, projectId),
-  }), { threadId: thread.thread_id, projectId: thread.project_id ?? null });
+  await withThreadTurn(thread.thread_id, res, async (state) => {
+    if (state.pending) {
+      res.status(409).json({ error: { code: 'PLAN_PENDING', message: 'Approve or decline the pending plan before sending another message.' } });
+      return;
+    }
+    await titleThread(thread.thread_id, body.text);
+    await touchThread(thread.thread_id);
+    const projectId = thread.project_id ?? state.projectId ?? null;
+    await pipe(res, runTurn({
+      threadId: thread.thread_id,
+      userId: req.userId,
+      projectId,
+      input: { messages: [new HumanMessage(body.text)] },
+      onProjectCreated: (id) => bindThreadProject(thread.thread_id, id),
+    }), { threadId: thread.thread_id, projectId });
+  });
 }));
 
 /** Approve or decline the pending plan, and continue the same thread. */
@@ -219,17 +240,23 @@ router.post('/threads/:threadId/resume', requireAuth, requireAgent, asyncHandler
     return res.status(404).json({ error: { code: 'THREAD_NOT_FOUND', message: 'No such thread' } });
   }
 
-  agentLog.info('plan.resume', { thread: thread.thread_id, approved: body.approved });
-  await touchThread(thread.thread_id);
-  // This is the turn in which an approved plan actually runs, so it is the one
-  // that can create a project — hence the same binding callback as above.
-  await pipe(res, req, resumeTurn({
-    threadId: thread.thread_id,
-    userId: req.userId,
-    projectId: thread.project_id ?? null,
-    decision: { approved: body.approved, note: body.note ?? null },
-    onProjectCreated: (projectId) => bindThreadProject(thread.thread_id, projectId),
-  }));
+  await withThreadTurn(thread.thread_id, res, async (state) => {
+    if (state.pending?.id !== body.planId) {
+      res.status(409).json({ error: { code: 'PLAN_CHANGED', message: 'This plan is no longer pending. Reopen the thread to see its current state.' } });
+      return;
+    }
+    agentLog.info('plan.resume', { thread: thread.thread_id, approved: body.approved });
+    await touchThread(thread.thread_id);
+    const projectId = thread.project_id ?? state.projectId ?? null;
+    await pipe(res, resumeTurn({
+      threadId: thread.thread_id,
+      userId: req.userId,
+      projectId,
+      planId: body.planId,
+      decision: { approved: body.approved, note: body.note ?? null },
+      onProjectCreated: (id) => bindThreadProject(thread.thread_id, id),
+    }), { threadId: thread.thread_id, projectId });
+  });
 }));
 
 export default router;

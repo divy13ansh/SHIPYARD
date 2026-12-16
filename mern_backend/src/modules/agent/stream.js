@@ -48,12 +48,17 @@ export function forwardChunk(send, chunk, state = { announced: new Set() }) {
   if (!Array.isArray(chunk)) return;
   const [mode, payload] = chunk;
 
+  if (mode === 'custom' && payload?.type === 'deployment_status') {
+    send('deployment', payload);
+    return;
+  }
+
   if (mode === 'messages') {
     const message = payload?.[0];
     if (!message) return;
 
     const type = message.getType?.() ?? message._getType?.();
-    if (type !== 'ai') return;
+    if (type !== 'ai' || message.additional_kwargs?.shipyardOutcome || message.additional_kwargs?.shipyardHistory) return;
 
     const text = textOf(message);
     if (text) send('token', { text });
@@ -69,15 +74,29 @@ export function forwardChunk(send, chunk, state = { announced: new Set() }) {
   }
 
   if (mode === 'updates' && payload && typeof payload === 'object') {
+    const sendInterrupt = (interrupt) => {
+      if (!interrupt) return;
+      if (state.interrupted) return;
+      state.interrupted = true;
+      send('interrupt', interrupt.value ? { ...interrupt.value, id: interrupt.id } : interrupt);
+    };
     for (const [node, update] of Object.entries(payload)) {
       if (node === '__interrupt__') {
-        const first = Array.isArray(update) ? update[0] : update;
-        send('interrupt', first?.value ?? first);
+        sendInterrupt(Array.isArray(update) ? update[0] : update);
         continue;
       }
       send('node', { name: node });
+      for (const message of update?.messages ?? []) {
+        if (message.additional_kwargs?.shipyardHistory) {
+          send('history', {
+            role: (message.getType?.() ?? message._getType?.()) === 'human' ? 'you' : 'agent',
+            text: textOf(message),
+          });
+        }
+        if (message.additional_kwargs?.shipyardOutcome) send('outcome', { text: textOf(message) });
+      }
       if (update && typeof update === 'object' && Array.isArray(update.__interrupt__)) {
-        send('interrupt', update.__interrupt__[0]?.value ?? update.__interrupt__[0]);
+        sendInterrupt(update.__interrupt__[0]);
       }
     }
   }

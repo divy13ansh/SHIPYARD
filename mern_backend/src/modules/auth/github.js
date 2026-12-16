@@ -105,6 +105,7 @@ export const github = {
   // Vercel's gitSource wants GitHub's numeric repo id, not just owner/name.
   repo: (t, o, r) => gh(`/repos/${o}/${r}`, t),
   branches: (t, o, r, page, perPage) => gh(`/repos/${o}/${r}/branches`, t, { page, per_page: perPage }),
+  branch: (t, o, r, branch) => gh(`/repos/${o}/${r}/branches/${encodeURIComponent(branch)}`, t),
   commits: (t, o, r, sha, page, perPage) =>
     gh(`/repos/${o}/${r}/commits`, t, { sha: sha || undefined, page, per_page: perPage }),
   /**

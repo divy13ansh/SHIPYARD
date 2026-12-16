@@ -119,7 +119,7 @@ test('add_node reports the created service, not "undefined"', async () => {
   await withApi({
     [`GET ${base}`]: { project: { githubUrl: 'https://github.com/divy13ansh/BALD' } },
     [`POST ${base}/services`]: { service: created },
-    [`GET ${base}/services`]: { services: [...SERVICES, created] },
+    [`GET ${base}/services`]: { services: SERVICES },
   }, async () => {
     const results = await applyOps({
       projectId: project,
@@ -200,12 +200,14 @@ test('deploy is requested before the link that needs its URL', async () => {
     [`POST ${base}/services/svc_47bf2e43f0eb4e138f851528525f6f0b/deployments`]: {
       deployment: { deploymentId: 'dep_1', status: 'queued' },
     },
+    'GET /api/v1/deployments/dep_1': { deployment: { id: 'dep_1', status: 'healthy' } },
     [`POST ${base}/services/svc_294fab7f064f4b059b5efdd729f24969/links`]: { varName: 'API_URL' },
   }, async (calls) => {
     // The shape the model proposed: the link before the deploy.
     const results = await applyOps({
       projectId: project,
       userId: 'usr_test',
+      deploymentPollMs: 0,
       ops: [
         { op: 'add_edge', to: 'site', from: 'api', varName: 'API_URL' },
         { op: 'deploy', service: 'api' },
@@ -237,6 +239,80 @@ test('ops after a failure are reported as not attempted, not dropped', async () 
     assert.equal(results[0].ok, false)
     assert.equal(results[1].skipped, true)
     assert.match(results[1].detail, /not attempted/)
+  })
+})
+
+const apiDeploy = `POST ${base}/services/${SERVICES[1].id}/deployments`
+
+test('a queued deployment is polled by real ID and reports an asynchronous build failure', async () => {
+  const states = [
+    { id: 'dep_django', status: 'building' },
+    { id: 'dep_django', status: 'failed', errorMessage: "No module named 'django'" },
+  ]
+  await withApi({
+    [`GET ${base}/services`]: { services: SERVICES },
+    [apiDeploy]: { deployment: { id: 'dep_django', status: 'queued' } },
+    'GET /api/v1/deployments/dep_django': () => ({ deployment: states.shift() }),
+  }, async (calls) => {
+    const statuses = []
+    const result = await applyOps({
+      projectId: project, userId: 'usr_test', deploymentPollMs: 0,
+      onDeploymentStatus: ({ status }) => statuses.push(status),
+      ops: [{ op: 'deploy', service: 'api' }, { op: 'add_edge', from: 'api', to: 'site' }],
+    })
+    assert.deepEqual(statuses, ['queued', 'building', 'failed'])
+    assert.equal(result[0].ok, false)
+    assert.match(result[0].detail, /No module named 'django'/)
+    assert.equal(result[1].skipped, true)
+    assert.equal(calls.filter((call) => call.key.startsWith('POST')).length, 1)
+  })
+})
+
+test('a slow deployment stays pending and its dependent link waits', async () => {
+  await withApi({
+    [`GET ${base}/services`]: { services: SERVICES },
+    [apiDeploy]: { deployment: { id: 'dep_slow', status: 'queued' } },
+  }, async (calls) => {
+    const updates = []
+    const result = await applyOps({
+      projectId: project, userId: 'usr_test', deploymentWaitMs: 0,
+      onDeploymentStatus: (update) => updates.push(update),
+      ops: [{ op: 'deploy', service: 'api' }, { op: 'add_edge', from: 'api', to: 'site' }],
+    })
+    assert.equal(result[0].pending, true)
+    assert.deepEqual(result[0].deployment, { deploymentId: 'dep_slow', name: 'api', status: 'queued' })
+    assert.equal(updates.at(-1).followup, true)
+    assert.equal(result[1].skipped, true)
+    assert.equal(calls.filter((call) => call.key.startsWith('POST')).length, 1)
+  })
+})
+
+test('a partial plan can reuse the matching Render service and configure Django in place', async () => {
+  const patch = {
+    renderRuntime: 'python',
+    installCommand: 'pip install -r requirements.txt',
+    buildCommand: 'python manage.py collectstatic --noinput',
+    preDeployCommand: 'python manage.py migrate --noinput',
+    startCommand: 'gunicorn oaktrek.wsgi:application',
+  }
+  await withApi({
+    [`GET ${base}`]: { project: { githubUrl: 'https://github.com/divy13ansh/BALD' } },
+    [`GET ${base}/services`]: { services: SERVICES },
+    [`PATCH ${base}/services/${SERVICES[1].id}`]: {},
+  }, async (calls) => {
+    const result = await applyOps({
+      projectId: project, userId: 'usr_test',
+      ops: [
+        { op: 'add_node', name: 'api', serviceType: 'backend', target: 'render' },
+        { op: 'update_service', service: 'api', patch },
+      ],
+    })
+    assert.ok(result.every((r) => r.ok), JSON.stringify(result))
+    assert.match(result[0].detail, /Reused existing service/)
+    assert.ok(!calls.some((call) => call.key.startsWith('POST')))
+    const body = calls.find((call) => call.key.startsWith('PATCH')).body
+    assert.deepEqual(body.serviceConfig.render, { runtime: 'python', installCommand: patch.installCommand })
+    assert.equal(body.preDeployCommand, patch.preDeployCommand)
   })
 })
 

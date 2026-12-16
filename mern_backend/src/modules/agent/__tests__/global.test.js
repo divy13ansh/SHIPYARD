@@ -126,6 +126,7 @@ test('create_project then add_node applies the node to the NEW project', async (
       return { project: { id: NEW_PROJECT, name: 'shop', githubUrl: 'https://github.com/me/shop' } }
     },
     [`GET /api/v1/projects/${NEW_PROJECT}`]: { project: { githubUrl: 'https://github.com/me/shop' } },
+    [`GET /api/v1/projects/${NEW_PROJECT}/services`]: { services: [] },
     [`POST /api/v1/projects/${NEW_PROJECT}/services`]: { service: { id: 'svc_a', name: 'api' } },
   }, async (calls) => {
     const bound = []
@@ -176,7 +177,7 @@ test('an op can name an existing project by name instead of id', async () => {
       services: [{ id: 'svc_api', name: 'api', serviceType: 'backend' }],
     },
     [`POST /api/v1/projects/${OLD_PROJECT}/services/svc_api/deployments`]: {
-      deployment: { deploymentId: 'dep_1', status: 'queued' },
+      deployment: { id: 'dep_1', status: 'healthy' },
     },
   }, async () => {
     const results = await applyOps({
@@ -185,7 +186,7 @@ test('an op can name an existing project by name instead of id', async () => {
       ops: [{ op: 'deploy', service: 'api', project: 'shop' }],
     })
     assert.equal(results[0].ok, true, JSON.stringify(results))
-    assert.match(results[0].detail, /api deploying/)
+    assert.match(results[0].detail, /api is healthy/)
   })
 })
 
@@ -196,7 +197,7 @@ test('a canvas thread still works with no project named on any op', async () => 
       services: [{ id: 'svc_api', name: 'api', serviceType: 'backend' }],
     },
     [`POST /api/v1/projects/${OLD_PROJECT}/services/svc_api/deployments`]: {
-      deployment: { deploymentId: 'dep_1', status: 'queued' },
+      deployment: { id: 'dep_1', status: 'healthy' },
     },
   }, async (calls) => {
     const results = await applyOps({

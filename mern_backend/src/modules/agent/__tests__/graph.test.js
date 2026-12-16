@@ -25,6 +25,9 @@ const { AIMessage, HumanMessage } = await import('@langchain/core/messages');
 const { Command, MemorySaver } = await import('@langchain/langgraph');
 const { makeGraphWith } = await import('../graph.js');
 const { makeProposePlanTool } = await import('../tools.js');
+const { forwardChunk } = await import('../stream.js');
+const { tool } = await import('@langchain/core/tools');
+const { z } = await import('zod');
 
 const OPS = [
   { op: 'add_node', name: 'db', serviceType: 'database', target: 'neon' },
@@ -122,6 +125,237 @@ test('declining applies nothing', async () => {
   assert.equal(calls.length, 0, 'nothing may be applied after a decline');
   assert.equal(interrupts(chunks).length, 0, 'the run continues rather than pausing again');
 });
+
+test('approval produces one factual outcome and later reads do not revive the plan', async () => {
+  let calls = 0;
+  const saver = new MemorySaver();
+  const graph = makeGraphWith({
+    tools: [
+      makeProposePlanTool(),
+      tool(async () => 'current services', { name: 'list_services', schema: z.object({}) }),
+    ],
+    llm: {
+      async invoke() {
+        calls++;
+        if (calls === 1) return new AIMessage({
+          content: '',
+          tool_calls: [{ name: 'propose_plan', args: { summary: 'Deploy API', ops: [{ op: 'deploy', service: 'api' }] }, id: 'plan_1' }],
+        });
+        if (calls === 2) return new AIMessage({
+          content: '',
+          tool_calls: [{ name: 'list_services', args: {}, id: 'read_1' }],
+        });
+        return new AIMessage('I checked your services.');
+      },
+    },
+  }).compile({ checkpointer: saver });
+  const executorGraph = makeGraphWith({
+    tools: [],
+    llm: { invoke: async () => assert.fail('approval has no active model') },
+    executor: async ({ onDeploymentStatus }) => {
+      onDeploymentStatus({ type: 'deployment_status', name: 'api', deploymentId: 'dep_1', status: 'building' });
+      return [{ op: 'deploy', ok: false, detail: 'API build failed: Django was missing.' }];
+    },
+  }).compile({ checkpointer: saver });
+  const config = { ...CONFIG, streamMode: ['updates', 'messages', 'custom'] };
+  const proposal = await drain(await graph.stream({ messages: [new HumanMessage('deploy api')], projectId: 'prj_test' }, config));
+  const interrupt = proposal.find(([mode, p]) => mode === 'updates' && p?.__interrupt__)?.[1].__interrupt__[0];
+  assert.ok(interrupt.id);
+
+  const outcome = await drain(await executorGraph.stream(new Command({ resume: { [interrupt.id]: { approved: true } } }), config));
+  assert.equal(calls, 1, 'the approval never re-enters model planning');
+  const events = [];
+  for (const chunk of outcome) forwardChunk((event, data) => events.push({ event, data }), chunk);
+  assert.deepEqual(events.filter((event) => event.event === 'outcome').map((event) => event.data.text),
+    ['Failed — API build failed: Django was missing.']);
+  assert.ok(events.some((event) => event.event === 'deployment' && event.data.status === 'building'));
+
+  const followup = await drain(await graph.stream({ messages: [new HumanMessage('list services')], projectId: 'prj_test' }, config));
+  assert.equal(calls, 3);
+  assert.deepEqual(interrupts(followup), []);
+});
+
+test('project-only setup from a deployment request leads to a separate scoped approval', async () => {
+  const applied = [];
+  const scopes = [];
+  const setup = { op: 'create_project', name: 'Mime_ai', githubUrl: 'https://github.com/example/Mime_ai' };
+  const service = { op: 'add_node', name: 'web', serviceType: 'backend', target: 'render' };
+  const deploy = { op: 'deploy', service: 'web' };
+  const proposal = (id, ops) => new AIMessage({
+    content: '', tool_calls: [{ name: 'propose_plan', args: { summary: id, ops }, id }],
+  });
+  let reasoned = 0;
+  const graph = makeGraphWith({
+    toolsForProject: async (scope) => {
+      scopes.push(scope);
+      return [makeProposePlanTool()];
+    },
+    llm: {
+      async invoke(messages) {
+        reasoned++;
+        if (reasoned === 1) return proposal('setup', [setup]);
+        assert.match(messages[0].content, /CONTINUE THE DEPLOYMENT/);
+        assert.match(messages[0].content, /prj_mime/);
+        if (reasoned === 2) return proposal('repeat', [setup]);
+        assert.match(messages.at(-1).content, /Setup already ran/);
+        return proposal('deploy', [service, deploy]);
+      },
+    },
+    executor: async ({ ops, projectId, onProjectCreated }) => {
+      applied.push({ ops, projectId });
+      if (ops[0].op === 'create_project') await onProjectCreated('prj_mime');
+      return ops.map(({ op }) => ({ op, ok: true, detail: `${op} applied` }));
+    },
+  }).compile({ checkpointer: new MemorySaver() });
+  const config = { ...CONFIG, configurable: { ...CONFIG.configurable, thread_id: 'thr_continue' } };
+  const first = await drain(await graph.stream({
+    messages: [new HumanMessage('https://github.com/example/Mime_ai I want you to deploy this')],
+    projectId: null,
+  }, config));
+  assert.deepEqual(interrupts(first).map(({ ops }) => ops), [[setup]]);
+  assert.deepEqual(applied, []);
+
+  const second = await drain(await graph.stream(new Command({ resume: { approved: true } }), config));
+  assert.deepEqual(applied, [{ ops: [setup], projectId: null }]);
+  assert.deepEqual(interrupts(second).map(({ ops }) => ops), [[service, deploy]]);
+  assert.ok(scopes.includes('prj_mime'));
+
+  const events = [];
+  const state = { announced: new Set() };
+  for (const chunk of second) forwardChunk((event) => events.push(event), chunk, state);
+  assert.ok(events.indexOf('outcome') >= 0);
+  assert.ok(events.indexOf('outcome') < events.indexOf('interrupt'));
+
+  const done = await drain(await graph.stream(new Command({ resume: { approved: true } }), config));
+  assert.deepEqual(applied[1], { ops: [service, deploy], projectId: 'prj_mime' });
+  assert.deepEqual(interrupts(done), []);
+  assert.equal(reasoned, 3);
+});
+
+test('a project-only request stops after setup', async () => {
+  let calls = 0;
+  const graph = makeGraphWith({
+    tools: [makeProposePlanTool()],
+    llm: {
+      async invoke() {
+        calls++;
+        return new AIMessage({
+          content: '',
+          tool_calls: [{
+            name: 'propose_plan', id: 'setup_only',
+            args: { summary: 'Create only', ops: [{ op: 'create_project', name: 'shop', githubUrl: 'example/shop' }] },
+          }],
+        });
+      },
+    },
+    executor: async ({ onProjectCreated }) => {
+      await onProjectCreated('prj_shop');
+      return [{ op: 'create_project', ok: true, detail: 'Project created' }];
+    },
+  }).compile({ checkpointer: new MemorySaver() });
+  await drain(await graph.stream({
+    messages: [new HumanMessage('Create a project for https://github.com/example/shop_deployment')],
+    projectId: null,
+  }, CONFIG));
+  const outcome = await drain(await graph.stream(new Command({ resume: { approved: true } }), CONFIG));
+  assert.equal(calls, 1);
+  assert.deepEqual(interrupts(outcome), []);
+});
+
+test('an unverified deployment returns to chat without an approval card', async () => {
+  let calls = 0;
+  const graph = makeGraphWith({
+    tools: [makeProposePlanTool()],
+    llm: {
+      async invoke(messages) {
+        if (++calls === 1) return new AIMessage({
+          content: '',
+          tool_calls: [{
+            name: 'propose_plan', id: 'unknown_drf',
+            args: { summary: 'I cannot inspect the canvas', ops: [{ op: 'deploy', service: 'DRF', branch: 'master' }] },
+          }],
+        });
+        assert.match(messages.at(-1).content, /No service named DRF/);
+        return new AIMessage('I found Django API. Which service did you mean?');
+      },
+    },
+    verifyPlan: async () => ({ ops: [], errors: ['No service named DRF. Available services are Django API.'] }),
+    executor: async () => assert.fail('an unverified plan must never execute'),
+  }).compile({ checkpointer: new MemorySaver() });
+  const chunks = await drain(await graph.stream({
+    messages: [new HumanMessage('I believe there was a DRF service as well')], projectId: 'prj_mime',
+  }, CONFIG));
+  assert.deepEqual(interrupts(chunks), []);
+  assert.equal(calls, 2);
+});
+
+test('approval records the decision but makes no changes if a verified branch disappears', async () => {
+  let branchExists = true;
+  const graph = makeGraphWith({
+    tools: [makeProposePlanTool()],
+    llm: {
+      async invoke() {
+        return new AIMessage({
+          content: '',
+          tool_calls: [{
+            name: 'propose_plan', id: 'gone_branch',
+            args: { summary: 'Deploy Django API', ops: [{ op: 'deploy', service: 'Django API', branch: 'main' }] },
+          }],
+        });
+      },
+    },
+    verifyPlan: async ({ ops }) => branchExists
+      ? { ops, errors: [] }
+      : { ops: [], errors: ['Could not verify branch “main”.'] },
+    executor: async () => assert.fail('a stale plan must not execute'),
+  }).compile({ checkpointer: new MemorySaver() });
+  await drain(await graph.stream({
+    messages: [new HumanMessage('Deploy Django API')], projectId: 'prj_mime',
+  }, CONFIG));
+  branchExists = false;
+  const chunks = await drain(await graph.stream(new Command({ resume: { approved: true } }), CONFIG));
+  const events = [];
+  for (const chunk of chunks) forwardChunk((event, data) => events.push({ event, data }), chunk);
+  assert.ok(events.some(({ event, data }) => event === 'history' && data.text === 'Accepted the plan.'));
+  assert.ok(events.some(({ event, data }) => event === 'outcome' && data.text.includes('Could not verify branch “main”')));
+});
+
+for (const approved of [true, false]) {
+  test(`the reviewed plan and ${approved ? 'acceptance' : 'decline'} survive reopening the thread`, async () => {
+    const saver = new MemorySaver();
+    const graph = makeGraphWith({
+      tools: [makeProposePlanTool()],
+      llm: {
+        async invoke() {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{
+              name: 'propose_plan', id: 'review_drf',
+              args: { summary: 'Deploy Django API', ops: [{ op: 'deploy', service: 'Django API', branch: 'main' }] },
+            }],
+          });
+        },
+      },
+      executor: async () => [{ op: 'deploy', ok: true, detail: 'Deployment started.' }],
+    }).compile({ checkpointer: saver });
+    await drain(await graph.stream({
+      messages: [new HumanMessage('Deploy Django API')], projectId: 'prj_mime',
+    }, CONFIG));
+    const chunks = await drain(await graph.stream(new Command({ resume: { approved, note: 'Use this branch' } }), CONFIG));
+    const history = [];
+    for (const chunk of chunks) {
+      forwardChunk((event, data) => { if (event === 'history') history.push(data); }, chunk);
+    }
+    assert.deepEqual(history, [
+      { role: 'agent', text: 'Proposed plan · Deploy Django API\n• Deploy Django API from main' },
+      { role: 'you', text: `${approved ? 'Accepted' : 'Declined'} the plan.\nUse this branch` },
+    ]);
+    const reopened = await makeGraphWith({}).compile({ checkpointer: saver }).getState(CONFIG);
+    assert.deepEqual(reopened.values.messages
+      .filter((message) => message.additional_kwargs?.shipyardHistory)
+      .map((message) => message.content), history.map(({ text }) => text));
+  });
+}
 
 test('an invalid op is rejected before it can reach the approval gate', async () => {
   let turn = 0;
