@@ -230,6 +230,9 @@ export function createRenderAdapter({ token, ownerId = null }) {
       if (envSpecificChanged.length > 0) {
         changed.envSpecificDetails = wantEnvSpecific;
       }
+      if (spec.preDeployCommand && !sameSetting(currentDetails.preDeployCommand, spec.preDeployCommand)) {
+        changed.preDeployCommand = spec.preDeployCommand;
+      }
 
       const topLevel = {};
       if (!sameSetting(existing.branch, spec.ref)) topLevel.branch = spec.ref;
@@ -245,12 +248,7 @@ export function createRenderAdapter({ token, ownerId = null }) {
         service = await rc.updateService(existing.id, {
           ...topLevel,
           ...(Object.keys(changed).length > 0
-            ? {
-              serviceDetails: {
-                ...changed,
-                ...(spec.preDeployCommand ? { preDeployCommand: spec.preDeployCommand } : {}),
-              },
-            }
+            ? { serviceDetails: changed }
             : {}),
         });
       }

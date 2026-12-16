@@ -18,11 +18,8 @@ import { z } from 'zod';
 import { requireAuth } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
-import { github } from '../auth/github.js';
-import { loadGithubToken } from '../auth/tokens.js';
 import { getService } from '../services/repository.js';
-import { parseRepository } from '../../integrations/core/shared/repository.js';
-import { inspectRepoDirectory, normalizeRootDir } from './reader.js';
+import { detectRepository } from './service.js';
 
 /**
  * Every field is optional and falls back to the saved row.
@@ -49,28 +46,13 @@ router.get('/', validate(querySchema, 'query'), asyncHandler(async (req, res) =>
     e.status = 400; e.code = 'UNSUPPORTED_SERVICE_TYPE'; throw e;
   }
 
-  const { owner, repo, fullName } = parseRepository(req.query.repository ?? service.repository);
-  const rootDirectory = normalizeRootDir(req.query.rootDirectory ?? service.rootDirectory);
-  const token = await loadGithubToken(req.userId);
-
-  // `branch` is NOT NULL with a default, so the repo lookup is only reached by
-  // a row written before that was true.
-  const branch = req.query.branch
-    ?? service.branch
-    ?? (await github.repo(token, owner, repo)).default_branch
-    ?? 'main';
-
-  const detection = await inspectRepoDirectory({
-    token, owner, repo, fullName, branch, rootDirectory,
-  });
-
   res.json({
-    detection: {
-      repository: fullName,
-      branch,
-      rootDirectory: rootDirectory === '' ? '.' : rootDirectory,
-      ...detection,
-    },
+    detection: await detectRepository({
+      userId: req.userId,
+      repository: req.query.repository ?? service.repository,
+      branch: req.query.branch ?? service.branch,
+      rootDirectory: req.query.rootDirectory ?? service.rootDirectory,
+    }),
   });
 }));
 

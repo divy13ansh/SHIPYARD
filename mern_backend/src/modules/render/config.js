@@ -98,6 +98,7 @@ export function renderConfig(serviceConfig) {
     plan: pick(PLANS, cfg.plan, RENDER_DEFAULTS.plan),
     autoDeployTrigger: pick(AUTO_DEPLOY_TRIGGERS, cfg.autoDeployTrigger, RENDER_DEFAULTS.autoDeployTrigger),
     healthCheckPath: blankToNull(cfg.healthCheckPath),
+    installCommand: blankToNull(cfg.installCommand),
     // Docker runtime only; ignored otherwise.
     dockerfilePath: blankToNull(cfg.dockerfilePath),
     dockerContext: blankToNull(cfg.dockerContext),
@@ -165,8 +166,13 @@ export function envSpecificDetails({ runtime, buildCommand, startCommand, cfg })
     throw e;
   }
 
+  const build = blankToNull(buildCommand);
+  const install = cfg.installCommand;
+  const alreadyInstalls = install && (build === install || build?.startsWith(`${install} &&`));
   return {
-    buildCommand: buildCommand || defaultBuildCommand(runtime),
+    buildCommand: install && !alreadyInstalls
+      ? [install, build].filter(Boolean).join(' && ')
+      : build || defaultBuildCommand(runtime),
     startCommand,
   };
 }

@@ -264,6 +264,7 @@ async function detectPython({ files, readText, signals, warnings }) {
     framework = 'django';
     frameworkLabel = 'Django';
     signals.push('manage.py + django');
+    if (hasDep('djangorestframework')) signals.push('Django REST Framework dependency');
     buildCommand = 'python manage.py collectstatic --noinput';
     preDeployCommand = 'python manage.py migrate --noinput';
     if (pkg) {

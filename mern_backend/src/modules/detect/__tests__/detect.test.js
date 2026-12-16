@@ -208,11 +208,12 @@ test('python: django reads its settings module out of manage.py', async () => {
   const r = await run({
     entries: dir('manage.py', 'requirements.txt', 'myshop/'),
     files: {
-      'requirements.txt': 'Django==5.0\ngunicorn\n',
+      'requirements.txt': 'Django==5.0\ndjangorestframework==3.15.2\ngunicorn\n',
       'manage.py': "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'myshop.settings')\n",
     },
   });
   assert.equal(r.framework, 'django');
+  assert.ok(r.signals.includes('Django REST Framework dependency'));
   assert.equal(r.commands.startCommand, 'gunicorn myshop.wsgi:application --bind 0.0.0.0:$PORT');
   assert.equal(r.commands.preDeployCommand, 'python manage.py migrate --noinput');
   assert.equal(r.commands.buildCommand, 'python manage.py collectstatic --noinput');
