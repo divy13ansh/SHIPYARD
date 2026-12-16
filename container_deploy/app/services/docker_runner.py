@@ -152,7 +152,9 @@ class DockerRunner:
 
     async def remove_container(self, container_id: str) -> None:
         """Force-remove a workload (failed deployments should not keep running)."""
-        await self._run_cmd(["docker", "rm", "-f", container_id], timeout=20)
+        code, out = await self._run_cmd(["docker", "rm", "-f", "--", container_id], timeout=20)
+        if code and "no such container" not in out.lower():
+            raise DockerRunnerException(f"docker rm failed: {out.strip()}")
 
     async def find_containers_by_label(self, key: str, value: str) -> List[str]:
         """Full container ids carrying label `key=value`, running or not.
@@ -166,7 +168,7 @@ class DockerRunner:
             timeout=15
         )
         if code != 0:
-            return []
+            raise DockerRunnerException(f"docker ps failed: {out.strip()}")
         return [line.strip() for line in out.splitlines() if line.strip()]
 
     async def get_listening_ports(self, container_id: str) -> List[Tuple[str, int]]:

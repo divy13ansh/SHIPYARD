@@ -189,6 +189,17 @@ async def test_full_cutover_over_rest(queue, fake):
 
 
 @pytest.mark.asyncio
+async def test_deletion_job_carries_project_commit_guard(queue, fake):
+    await queue.enqueue_deletion(DeletionRequest(
+        container_id="ctr_old", project_id="prj_deleted", service_id="svc_deleted",
+        reason="service_deleted", after_delete="project",
+    ))
+    job = json.loads(fake.lists["deletions:queue"][0])
+    assert job["after_delete"] == "project"
+    assert job["project_id"] == "prj_deleted"
+
+
+@pytest.mark.asyncio
 async def test_failed_push_over_rest_clears_the_dedupe_marker(queue, fake):
     """Same guarantee as the TCP path: a job that never got queued must be
     retryable."""

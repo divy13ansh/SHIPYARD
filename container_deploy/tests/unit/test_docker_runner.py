@@ -146,4 +146,15 @@ async def test_remove_container(runner):
     with patch.object(runner, "_run_cmd", new_callable=AsyncMock) as mock_cmd:
         mock_cmd.return_value = (0, "c1a2b3d4e5f6\n")
         await runner.remove_container("c1a2b3d4e5f6")
-        mock_cmd.assert_awaited_once_with(["docker", "rm", "-f", "c1a2b3d4e5f6"], timeout=20)
+        mock_cmd.assert_awaited_once_with(["docker", "rm", "-f", "--", "c1a2b3d4e5f6"], timeout=20)
+
+
+@pytest.mark.asyncio
+async def test_remove_container_ignores_missing_container_but_raises_daemon_failure(runner):
+    with patch.object(runner, "_run_cmd", new_callable=AsyncMock) as mock_cmd:
+        mock_cmd.return_value = (1, "Error response from daemon: No such container: old")
+        await runner.remove_container("old")
+
+        mock_cmd.return_value = (1, "Cannot connect to the Docker daemon")
+        with pytest.raises(DockerRunnerException, match="Cannot connect"):
+            await runner.remove_container("old")

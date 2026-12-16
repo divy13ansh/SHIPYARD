@@ -1,5 +1,6 @@
-import { query } from '../../db/pool.js';
+import { query, withTransaction } from '../../db/pool.js';
 import { ID } from '../../utils/ids.js';
+import { queueContainerTeardowns } from '../deployments/teardown.js';
 
 // SQL lives here; routes stay thin. Every query scopes on projects.user_id.
 // Unknown resources return 404 (never 403) to avoid leaking existence.
@@ -12,9 +13,6 @@ export function toCamelProject(r) {
     updatedAt: r.updated_at ?? null,
   };
 }
-
-// Non-terminal deployment states that block project deletion.
-const ACTIVE = ['queued', 'validating', 'building', 'deploying', 'rolling_back'];
 
 export async function createProject(userId, { name, githubUrl }) {
   try {
@@ -77,18 +75,20 @@ export async function updateProject(userId, projectId, patch) {
 }
 
 export async function deleteProject(userId, projectId) {
-  await getProject(userId, projectId);
-  const { rows } = await query(
-    `SELECT COUNT(*)::int AS n FROM deployments d
-     JOIN services s ON s.service_id = d.service_id
-     JOIN projects p ON p.project_id = s.project_id
-     WHERE p.project_id = $1 AND p.user_id = $2 AND d.status = ANY($3)`,
-    [projectId, userId, ACTIVE]
-  );
-  if (rows[0].n > 0) {
-    const e = new Error('Cannot delete project: non-terminal deployments in progress. Cancel them first.');
-    e.status = 409; e.code = 'ACTIVE_DEPLOYMENTS'; throw e;
-  }
-  // services (and their deployments, env vars, domains) are ON DELETE CASCADE.
-  await query(`DELETE FROM projects WHERE project_id = $1 AND user_id = $2`, [projectId, userId]);
+  await withTransaction(async (client) => {
+    const project = await client.query(
+      'SELECT project_id FROM projects WHERE project_id = $1 AND user_id = $2 FOR UPDATE',
+      [projectId, userId]
+    );
+    if (project.rows.length === 0) {
+      const e = new Error('Project not found');
+      e.status = 404; e.code = 'NOT_FOUND'; throw e;
+    }
+    const { rows: services } = await client.query(
+      'SELECT service_id FROM services WHERE project_id = $1 ORDER BY service_id FOR UPDATE',
+      [projectId]
+    );
+    await queueContainerTeardowns(client, services.map((row) => row.service_id), projectId, 'project');
+    await client.query('DELETE FROM projects WHERE project_id = $1 AND user_id = $2', [projectId, userId]);
+  });
 }

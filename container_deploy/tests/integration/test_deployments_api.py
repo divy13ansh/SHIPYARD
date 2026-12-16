@@ -42,7 +42,7 @@ def mock_redis():
 def mock_deployer():
     deployer = MagicMock()
     deployer.execute = AsyncMock()
-    deployer.set_state = AsyncMock()
+    deployer.set_state = AsyncMock(return_value=True)
     deployer.emit_event = AsyncMock()
     return deployer
 
@@ -115,6 +115,16 @@ async def test_cancel_deployment_endpoint(client, mock_conn, mock_deployer):
         data = resp.json()
         assert data["status"] == "cancelled"
         mock_deployer.set_state.assert_awaited_once_with("dep_cancel_1", "cancelled")
+
+
+@pytest.mark.asyncio
+async def test_cancel_deployment_endpoint_loses_to_promotion(client, mock_conn, mock_deployer):
+    mock_conn.fetchrow.return_value = {"status": "deploying"}
+    mock_deployer.set_state.return_value = False
+    async with client as c:
+        resp = await c.post("/internal/v1/deployments/dep_cancel_1/cancel")
+    assert resp.status_code == 409
+    mock_deployer.emit_event.assert_not_awaited()
 
 @pytest.mark.asyncio
 async def test_record_deployment_event(client, mock_deployer):

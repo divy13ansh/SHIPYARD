@@ -1,7 +1,7 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
-from app.models.job import DeploymentJob, ServiceConfigSnapshot
+from app.models.job import DeletionJob, DeploymentJob, ServiceConfigSnapshot
 from app.services.deployer_service import DeployerService, build_deploy_hostname
 
 class MockPoolContext:
@@ -17,7 +17,8 @@ class MockPoolContext:
 @pytest.fixture
 def mock_conn():
     conn = AsyncMock()
-    conn.execute = AsyncMock()
+    conn.execute = AsyncMock(return_value="UPDATE 1")
+    conn.fetchval = AsyncMock(return_value="deploying")
     return conn
 
 @pytest.fixture
@@ -99,7 +100,7 @@ async def test_execute_happy_path(deployer, sample_job, mock_conn, mock_docker_r
     last_update = update_calls[-1]
     args = last_update[0]
     assert args[1] == "healthy"  # $1: status
-    assert args[5] == "cnt_456"   # $5: container_id
+    assert any(call.args[1] == "deploying" and call.args[5] == "cnt_456" for call in update_calls)
     # Keyed on the service id, so a redeploy keeps the same public address.
     assert args[6] == "https://shipyard-web-svc-200.divy13ansh.in"  # $6: deployment_url
 
@@ -365,6 +366,102 @@ async def test_execute_keeps_previous_container_when_new_one_is_unhealthy(
     assert "old_container_111" not in [
         c.args[0] for c in mock_docker_runner.stop_container.await_args_list
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", ["queued", "building", "docker_run", "probe"])
+async def test_cancelled_deployment_never_promotes_or_retires_previous_workload(
+    deployer, sample_job, mock_conn, mock_image_builder, mock_docker_runner, cancel_at
+):
+    status = "cancelled" if cancel_at == "queued" else "queued"
+
+    async def write(query, *args):
+        nonlocal status
+        if "UPDATE deployments" not in query:
+            return "INSERT 0 1"
+        assert "status NOT IN ('cancelled', 'healthy', 'rolled_back')" in query
+        if status == "cancelled":
+            return "UPDATE 0"
+        status = args[0]
+        return "UPDATE 1"
+
+    async def get_status(*args):
+        return status
+
+    async def build(**kwargs):
+        nonlocal status
+        if cancel_at == "building":
+            status = "cancelled"
+
+    async def run(**kwargs):
+        nonlocal status
+        if cancel_at == "docker_run":
+            status = "cancelled"
+        return "cnt_456"
+
+    async def probe(*args):
+        nonlocal status
+        status = "cancelled"
+        return True
+
+    mock_conn.execute.side_effect = write
+    mock_conn.fetchval.side_effect = get_status
+    mock_image_builder.build.side_effect = build
+    mock_docker_runner.run_container.side_effect = run
+    mock_docker_runner.probe_port.side_effect = probe
+    await deployer.execute(sample_job, healthcheck_max_retries=1, poll_interval=0)
+
+    assert status == "cancelled"
+    if cancel_at == "queued":
+        mock_image_builder.build.assert_not_awaited()
+    if cancel_at in ("queued", "building"):
+        mock_docker_runner.run_container.assert_not_awaited()
+    else:
+        mock_docker_runner.remove_container.assert_awaited_once_with("cnt_456")
+    mock_docker_runner.stop_container.assert_not_awaited()
+    events = [c.args[3] for c in mock_conn.execute.call_args_list if "INSERT INTO deployment_events" in c.args[0]]
+    assert "RELEASE_HEALTHY" not in events
+
+
+@pytest.mark.asyncio
+async def test_job_for_deleted_service_is_not_recreated(deployer, sample_job, mock_conn, mock_image_builder):
+    mock_conn.execute.return_value = "UPDATE 0"
+    mock_conn.fetchval.return_value = None
+    await deployer.execute(sample_job)
+    mock_conn.execute.assert_awaited_once()
+    mock_image_builder.build.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["service", "project"])
+@pytest.mark.parametrize("entity_exists", [False, True])
+async def test_teardown_waits_for_resource_deletion(
+    deployer, mock_conn, mock_docker_runner, scope, entity_exists
+):
+    mock_conn.fetchval.return_value = 1 if entity_exists else None
+    job = DeletionJob(
+        action="delete", job_id="del_1", container_id="old", after_delete=scope,
+        project_id="project_1", service_id="service_1",
+    )
+    await deployer.execute_deletion(job)
+    assert "FOR KEY SHARE" in mock_conn.fetchval.call_args.args[0]
+    assert mock_conn.fetchval.call_args.args[1] == f"{scope}_1"
+    if entity_exists:
+        mock_docker_runner.remove_container.assert_not_awaited()
+    else:
+        mock_docker_runner.remove_container.assert_awaited_once_with("old")
+
+
+@pytest.mark.asyncio
+async def test_legacy_service_deletion_job_preserves_containers_for_existing_service(
+    deployer, mock_conn, mock_docker_runner
+):
+    mock_conn.fetchval.return_value = 1
+    await deployer.execute_deletion(DeletionJob(
+        action="delete", job_id="legacy", container_id="live",
+        reason="service_deleted", service_id="svc_1",
+    ))
+    mock_docker_runner.remove_container.assert_not_awaited()
 
 @pytest.mark.asyncio
 async def test_retire_superseded_never_touches_the_new_container(

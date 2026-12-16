@@ -21,6 +21,7 @@ def mock_redis():
 def mock_deployer_service():
     service = MagicMock()
     service.execute = AsyncMock()
+    service.execute_deletion = AsyncMock()
     service.mark_terminal_failed = AsyncMock()
     return service
 
@@ -144,4 +145,35 @@ async def test_start_loop_handles_timeout_silently(worker, mock_redis, settings)
     assert worker.is_running is False
     # The poll timeout must come from settings, not a hardcoded 5s
     assert mock_redis.blpop.call_args.kwargs.get("timeout") == settings.QUEUE_POLL_TIMEOUT_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_start_consumes_deletion_queue(worker, mock_redis, mock_deployer_service, settings):
+    payload = {"action": "delete", "job_id": "del_1", "container_id": "retired"}
+
+    async def pop(names, *, timeout):
+        assert names == [settings.DELETE_QUEUE_KEY, settings.QUEUE_NAME]
+        worker.stop()
+        return settings.DELETE_QUEUE_KEY, json.dumps(payload)
+
+    mock_redis.blpop.side_effect = pop
+    await worker.start()
+    assert mock_deployer_service.execute_deletion.await_args.args[0].container_id == "retired"
+    mock_deployer_service.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_deletion_is_retried_on_deletion_queue(
+    worker, mock_redis, mock_deployer_service, settings
+):
+    mock_deployer_service.execute_deletion.side_effect = RuntimeError("Docker is unavailable")
+    await worker.handle_job(json.dumps({
+        "action": "delete", "job_id": "del_1", "container_id": "retired",
+        "after_delete": "project", "project_id": "prj_test",
+    }))
+    queue, payload = mock_redis.rpush.await_args.args
+    assert queue == settings.DELETE_QUEUE_KEY
+    assert json.loads(payload)["retry_count"] == 1
+    assert json.loads(payload)["after_delete"] == "project"
+    mock_deployer_service.mark_terminal_failed.assert_not_awaited()
 

@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 class DeploymentStatus(str, Enum):
@@ -43,3 +43,14 @@ class DeploymentJob(BaseModel):
     branch: str
     config_snapshot: ServiceConfigSnapshot
     retry_count: int = 0
+
+
+class DeletionJob(BaseModel):
+    action: Literal["delete"]
+    job_id: str = Field(min_length=1)
+    container_id: str = Field(min_length=1)
+    project_id: Optional[str] = None
+    service_id: Optional[str] = None
+    reason: Optional[str] = None
+    after_delete: Optional[Literal["service", "project"]] = None
+    retry_count: int = Field(0, ge=0)

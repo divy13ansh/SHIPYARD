@@ -8,7 +8,7 @@ import asyncpg
 
 import re
 from app.config import get_settings
-from app.models.job import DeploymentJob
+from app.models.job import DeletionJob, DeploymentJob
 from app.services.image_builder import ImageBuilder
 from app.services.docker_runner import DockerRunner
 
@@ -121,7 +121,7 @@ class DeployerService:
         deployment_id: str,
         status: str,
         extra_fields: Optional[Dict[str, Any]] = None
-    ) -> None:
+    ) -> bool:
         now = datetime.now(timezone.utc)
         extras = extra_fields or {}
 
@@ -140,9 +140,11 @@ class DeployerService:
                 container_id = COALESCE($5, container_id),
                 deployment_url = COALESCE($6, deployment_url)
             WHERE deployment_id = $7
+              AND status NOT IN ('cancelled', 'healthy', 'rolled_back')
+              AND ($1 <> 'cancelled' OR status <> 'failed')
         """
         async with self.db_pool.acquire() as conn:
-            await conn.execute(
+            result = await conn.execute(
                 query,
                 status,
                 started_at,
@@ -152,10 +154,38 @@ class DeployerService:
                 deployment_url,
                 deployment_id
             )
+        return result == "UPDATE 1"
+
+    async def execute_deletion(self, job: DeletionJob) -> None:
+        scope = job.after_delete
+        # Older service deletes queued before checking for active deployments.
+        # A backlog entry may refer to a service whose deletion was refused.
+        if not scope and job.reason == "service_deleted" and job.service_id:
+            scope = "service"
+        if scope:
+            entity = job.service_id if scope == "service" else job.project_id
+            if not entity:
+                raise ValueError(f"Deletion job {job.job_id} requires a {scope} id")
+            # A row lock waits for the enqueueing transaction to commit or
+            # roll back. Jobs from a rolled-back deletion leave Docker alone.
+            query = (
+                "SELECT 1 FROM services WHERE service_id = $1 FOR KEY SHARE"
+                if scope == "service"
+                else "SELECT 1 FROM projects WHERE project_id = $1 FOR KEY SHARE"
+            )
+            async with self.db_pool.acquire() as conn:
+                if await conn.fetchval(query, entity):
+                    return
+        await self.docker_runner.remove_container(job.container_id)
+
+    async def deployment_status(self, deployment_id: str) -> Optional[str]:
+        async with self.db_pool.acquire() as conn:
+            return await conn.fetchval("SELECT status FROM deployments WHERE deployment_id = $1", deployment_id)
 
     async def mark_terminal_failed(self, deployment_id: str, error_msg: str) -> None:
         try:
-            await self.set_state(deployment_id, "failed")
+            if not await self.set_state(deployment_id, "failed"):
+                return
         except Exception as e:
             logger.warning(f"Failed to set status to failed: {e}")
         try:
@@ -172,16 +202,11 @@ class DeployerService:
         except Exception as e:
             logger.warning(f"Failed to persist deployment log for {deployment_id}: {e}")
 
-    async def execute(
-        self,
-        job: DeploymentJob,
-        healthcheck_max_retries: int = 12,
-        poll_interval: float = 5.0
-    ) -> None:
+    async def seed_standalone_deployment(self, job: DeploymentJob) -> None:
         dep_id = job.deployment_id
         cfg = job.config_snapshot
 
-        # 0. Ensure base entities exist in DB (supports standalone queue testing without FK errors)
+        # Standalone tests can populate their own disposable database.
         try:
             async with self.db_pool.acquire() as conn:
                 await conn.execute(
@@ -252,8 +277,25 @@ class DeployerService:
         except Exception as e:
             logger.warning(f"Could not auto-seed deployment row: {e}")
 
-        # 1. Validating
-        await self.set_state(dep_id, "validating")
+    async def execute(
+        self,
+        job: DeploymentJob,
+        healthcheck_max_retries: int = 12,
+        poll_interval: float = 5.0
+    ) -> None:
+        dep_id = job.deployment_id
+        cfg = job.config_snapshot
+
+        if get_settings().ALLOW_STANDALONE_SEED and await self.deployment_status(dep_id) is None:
+            await self.seed_standalone_deployment(job)
+
+        # A cancelled job may still be queued. A missing deployment belongs
+        # to a deleted service or project when running with the control plane.
+        if not await self.set_state(dep_id, "validating"):
+            if await self.deployment_status(dep_id) in (None, "cancelled"):
+                for container_id in await self.docker_runner.find_containers_by_label("shipyard.deployment_id", dep_id):
+                    await self.docker_runner.remove_container(container_id)
+            return
         await self.emit_event(dep_id, "VALIDATION_START", "Validating configuration parameters")
 
         if not cfg.repository:
@@ -264,7 +306,8 @@ class DeployerService:
         await self.emit_event(dep_id, "VALIDATION_PASSED", "Configuration verified successfully")
 
         # 2. Building
-        await self.set_state(dep_id, "building")
+        if not await self.set_state(dep_id, "building"):
+            return
         image_tag = f"shipyard-app/{sanitize_image_name(cfg.service_name)}:{dep_id[:8]}"
         await self.emit_event(dep_id, "BUILD_START", f"Compiling image {image_tag}")
 
@@ -288,7 +331,8 @@ class DeployerService:
         await self.emit_event(dep_id, "BUILD_SUCCESS", f"Built image {image_tag}")
 
         # 3. Deploying Workload via DockerRunner
-        await self.set_state(dep_id, "deploying", {"image_id": image_tag})
+        if not await self.set_state(dep_id, "deploying", {"image_id": image_tag}):
+            return
         await self.emit_event(dep_id, "DEPLOY_START", "Launching container workload on host Docker daemon")
 
         svc_clean = sanitize_container_name(cfg.service_name)
@@ -368,84 +412,95 @@ class DeployerService:
             await self.mark_terminal_failed(dep_id, f"Workload creation failed: {e}")
             raise
 
-        # 4. Health Polling Loop
-        # "running" is not proof of a working deployment: a container whose
-        # process binds 127.0.0.1 (or the wrong port) is up but unreachable,
-        # which surfaces to users as a Cloudflare 502 while the deployment is
-        # reported healthy. So we also dial the container IP on the declared
-        # port - the same connection Traefik makes - before calling it healthy.
-        probe_ports = [int(p.get("containerPort")) for p in effective_ports if p.get("containerPort")]
-        await self.emit_event(dep_id, "HEALTH_CHECK_WAIT", f"Awaiting running status for container {container_id}")
-        is_healthy = False
-        final_status = "unknown"
-        active_listeners: List[Tuple[str, int]] = []
-        for _ in range(healthcheck_max_retries):
-            await asyncio.sleep(poll_interval)
-            try:
-                status = await self.docker_runner.get_container_status(container_id)
-                final_status = status
-            except Exception:
-                continue  # Interim polling glitch
-            if status in ["exited", "dead"]:
-                break
-            if status != "running":
-                continue
-            if await self._probe_listener(container_id, probe_ports):
-                is_healthy = True
-                break
-            # Check active socket listeners to see what ports the container has actually opened
-            try:
-                active = await self.docker_runner.get_listening_ports(container_id)
-                if active:
-                    active_listeners = active
-            except Exception:
-                pass
-
-        # Capture container runtime logs
-        runtime_logs = ""
+        committed = False
         try:
-            runtime_logs = await self.docker_runner.get_container_logs(container_id)
-            if runtime_logs:
-                await self.append_log(dep_id, "stdout", runtime_logs)
-        except Exception as e:
-            logger.warning(f"Failed to capture container logs: {e}")
+            # Store the candidate before probing so cancellation can queue its
+            # teardown even if this worker exits during the health check.
+            if not await self.set_state(dep_id, "deploying", {"container_id": container_id}):
+                return
 
-        # 5. Final Evaluation
-        public_url = f"https://{deploy_hostname}"
-        if is_healthy:
-            await self.set_state(
-                dep_id,
-                "healthy",
-                {"container_id": container_id, "deployment_url": public_url}
-            )
-            await self.emit_event(dep_id, "RELEASE_HEALTHY", f"Deployment is healthy and live at {public_url}")
-            # Cut over only now that the replacement is proven: a failed build
-            # must never take the running version down. Required rather than
-            # tidy-up, because the hostname is stable per service - leaving the
-            # old container up means two containers answering to one Host rule.
-            await self.retire_superseded_containers(dep_id, cfg.service_id, container_id)
-        else:
+            # 4. Health Polling Loop
+            # "running" is not proof of a working deployment: a container whose
+            # process binds 127.0.0.1 (or the wrong port) is up but unreachable,
+            # which surfaces to users as a Cloudflare 502 while the deployment is
+            # reported healthy. So we also dial the container IP on the declared
+            # port - the same connection Traefik makes - before calling it healthy.
+            probe_ports = [int(p.get("containerPort")) for p in effective_ports if p.get("containerPort")]
+            await self.emit_event(dep_id, "HEALTH_CHECK_WAIT", f"Awaiting running status for container {container_id}")
+            is_healthy = False
+            final_status = "unknown"
+            active_listeners: List[Tuple[str, int]] = []
+            for _ in range(healthcheck_max_retries):
+                await asyncio.sleep(poll_interval)
+                if await self.deployment_status(dep_id) != "deploying":
+                    return
+                try:
+                    status = await self.docker_runner.get_container_status(container_id)
+                    final_status = status
+                except Exception:
+                    continue  # Interim polling glitch
+                if status in ["exited", "dead"]:
+                    break
+                if status != "running":
+                    continue
+                if await self._probe_listener(container_id, probe_ports):
+                    is_healthy = True
+                    break
+                # Check active socket listeners to see what ports the container has actually opened
+                try:
+                    active = await self.docker_runner.get_listening_ports(container_id)
+                    if active:
+                        active_listeners = active
+                except Exception:
+                    pass
+
+            # Capture container runtime logs
+            runtime_logs = ""
             try:
-                if not active_listeners:
-                    active_listeners = await self.docker_runner.get_listening_ports(container_id)
-            except Exception:
-                pass
-            reason = self.diagnose_unreachable(
-                runtime_logs,
-                probe_ports or [primary_port],
-                active_listeners,
-                container_status=final_status
-            )
-            err = f"Container {container_id} is not serving traffic: {reason}"
-            await self.emit_event(dep_id, "UNREACHABLE_PORT", reason)
-            # A failed workload must not keep running: it would squat on the
-            # host and keep answering with someone else's 502 behind a router.
-            try:
-                await self.docker_runner.remove_container(container_id)
+                runtime_logs = await self.docker_runner.get_container_logs(container_id)
+                if runtime_logs:
+                    await self.append_log(dep_id, "stdout", runtime_logs)
             except Exception as e:
-                logger.warning(f"Failed to remove unhealthy container {container_id}: {e}")
-            await self.mark_terminal_failed(dep_id, err)
-            raise TimeoutError(err)
+                logger.warning(f"Failed to capture container logs: {e}")
+
+            # 5. Final Evaluation
+            public_url = f"https://{deploy_hostname}"
+            if is_healthy:
+                committed = await self.set_state(dep_id, "healthy", {"deployment_url": public_url})
+                if not committed:
+                    return
+                await self.emit_event(dep_id, "RELEASE_HEALTHY", f"Deployment is healthy and live at {public_url}")
+                # Cut over only now that the replacement is proven: a failed build
+                # must never take the running version down. Required rather than
+                # tidy-up, because the hostname is stable per service - leaving the
+                # old container up means two containers answering to one Host rule.
+                await self.retire_superseded_containers(dep_id, cfg.service_id, container_id)
+            else:
+                try:
+                    if not active_listeners:
+                        active_listeners = await self.docker_runner.get_listening_ports(container_id)
+                except Exception:
+                    pass
+                reason = self.diagnose_unreachable(
+                    runtime_logs,
+                    probe_ports or [primary_port],
+                    active_listeners,
+                    container_status=final_status
+                )
+                err = f"Container {container_id} is not serving traffic: {reason}"
+                await self.emit_event(dep_id, "UNREACHABLE_PORT", reason)
+                if await self.deployment_status(dep_id) != "deploying":
+                    return
+                await self.mark_terminal_failed(dep_id, err)
+                raise TimeoutError(err)
+        finally:
+            if not committed:
+                try:
+                    await self.docker_runner.remove_container(container_id)
+                except Exception as e:
+                    logger.warning("Could not remove deployment candidate %s: %s", container_id, e)
+                    if await self.deployment_status(dep_id) in (None, "cancelled"):
+                        raise
 
     async def retire_superseded_containers(
         self, deployment_id: str, service_id: str, keep_container_id: str

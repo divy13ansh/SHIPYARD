@@ -99,13 +99,17 @@ async def cancel_deployment(
             detail=f"Deployment is already in terminal state: {current_status}"
         )
 
-    await deployer.set_state(deployment_id, "cancelled")
+    if not await deployer.set_state(deployment_id, "cancelled"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Deployment finished or was removed before it could be cancelled"
+        )
     await deployer.emit_event(deployment_id, "DEPLOYMENT_CANCELLED", "Deployment cancelled by user request")
 
     return CancelJobResponse(
         deployment_id=deployment_id,
         status="cancelled",
-        message="Execution pipeline terminated"
+        message="Cancellation recorded"
     )
 
 @router.post("/{deployment_id}/retry", response_model=RetryJobResponse)

@@ -104,6 +104,7 @@ class DeletionRequest(StrictModel):
     service_id: str | None = None
     project_id: str | None = None
     reason: Literal["service_deleted", "superseded", "manual", "rollback"] = "manual"
+    after_delete: Literal["service", "project"] | None = None
 
 
 class CallbackRequest(StrictModel):

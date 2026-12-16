@@ -1,5 +1,6 @@
-import { query } from '../../db/pool.js';
+import { query, withTransaction } from '../../db/pool.js';
 import { ID } from '../../utils/ids.js';
+import { queueContainerTeardowns } from '../deployments/teardown.js';
 import { SERVICE_TYPES } from './serviceTypes.js';
 
 // Single serializer so secret-looking values in service_config can be
@@ -142,20 +143,21 @@ export async function updateService(userId, projectId, serviceId, patch) {
   }
 }
 
-const ACTIVE = ['queued', 'validating', 'building', 'deploying', 'rolling_back'];
-
 export async function deleteService(userId, projectId, serviceId) {
-  await getService(userId, projectId, serviceId);
-  const { rows } = await query(`SELECT COUNT(*)::int AS n FROM deployments WHERE service_id=$1 AND status = ANY($2)`, [serviceId, ACTIVE]);
-  if (rows[0].n > 0) {
-    const e = new Error('Service has non-terminal deployments. Cancel them first.');
-    e.status = 409; e.code = 'ACTIVE_DEPLOYMENTS'; throw e;
-  }
-  await query(
-    `DELETE FROM services s USING projects p
-     WHERE s.service_id=$1 AND s.project_id=$2 AND p.project_id=s.project_id AND p.user_id=$3`,
-    [serviceId, projectId, userId]
-  );
+  return withTransaction(async (client) => {
+    const { rows } = await client.query(
+      `SELECT s.service_id FROM services s JOIN projects p ON p.project_id = s.project_id
+       WHERE s.service_id = $1 AND s.project_id = $2 AND p.user_id = $3 FOR UPDATE OF s`,
+      [serviceId, projectId, userId]
+    );
+    if (rows.length === 0) {
+      const e = new Error('Service not found');
+      e.status = 404; e.code = 'NOT_FOUND'; throw e;
+    }
+    const teardown = await queueContainerTeardowns(client, [serviceId], projectId, 'service');
+    await client.query('DELETE FROM services WHERE service_id = $1', [serviceId]);
+    return teardown;
+  });
 }
 
 /**

@@ -189,7 +189,7 @@ export function createContainerAdapter() {
       };
     },
 
-    async destroy({ containerId, deploymentId, serviceId, projectId, reason = 'manual' }) {
+    async destroy({ containerId, deploymentId, serviceId, projectId, reason = 'manual', afterDelete }) {
       if (!containerId) return { skipped: 'no-container-id' };
       const result = await call('POST', '/api/v1/deletions', {
         body: {
@@ -198,6 +198,7 @@ export function createContainerAdapter() {
           service_id: serviceId ?? null,
           project_id: projectId ?? null,
           reason,
+          ...(afterDelete ? { after_delete: afterDelete } : {}),
         },
         context: 'deletion enqueue',
       });

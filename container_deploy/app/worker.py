@@ -6,7 +6,7 @@ from typing import Optional
 import redis.asyncio as aioredis
 
 from app.config import Settings
-from app.models.job import DeploymentJob
+from app.models.job import DeletionJob, DeploymentJob
 from app.services.deployer_service import DeployerService
 
 logger = logging.getLogger(__name__)
@@ -28,7 +28,8 @@ class DeploymentWorker:
         self.is_running = True
         logger.info("DeploymentWorker started. Running stuck jobs recovery...")
         await self.recover_stuck_jobs()
-        logger.info(f"Listening on queue '{self.settings.QUEUE_NAME}'...")
+        queue_names = [self.settings.DELETE_QUEUE_KEY, self.settings.QUEUE_NAME]
+        logger.info("Listening on queues %s", queue_names)
 
         poll_timeout = self.settings.QUEUE_POLL_TIMEOUT_SECONDS
         consecutive_failures = 0
@@ -38,7 +39,7 @@ class DeploymentWorker:
                 # Blocking poll; raises `poll_timeout` so shutdown checks are
                 # responsive while keeping the billed-command rate low for
                 # metered providers like Upstash.
-                item = await self.redis.blpop(self.settings.QUEUE_NAME, timeout=poll_timeout)
+                item = await self.redis.blpop(queue_names, timeout=poll_timeout)
                 consecutive_failures = 0
                 if not item:
                     continue
@@ -76,12 +77,19 @@ class DeploymentWorker:
     async def handle_job(self, raw_payload: str) -> None:
         try:
             data = json.loads(raw_payload)
-            job = DeploymentJob.model_validate(data)
+            queue_name = self.settings.QUEUE_NAME
+            if isinstance(data, dict) and data.get("action") == "delete":
+                job = DeletionJob.model_validate(data)
+                job_id = job.job_id
+                queue_name = self.settings.DELETE_QUEUE_KEY
+            else:
+                job = DeploymentJob.model_validate(data)
+                job_id = job.deployment_id
         except Exception as e:
             logger.error(f"Malformed job payload rejected: {raw_payload}. Error: {e}")
             return
 
-        job_key = f"{job.deployment_id}:{job.retry_count}"
+        job_key = f"{job_id}:{job.retry_count}"
         # 1. Mark in processing set with timestamp
         await self.redis.hset(
             self.settings.PROCESSING_SET,
@@ -90,29 +98,32 @@ class DeploymentWorker:
         )
 
         try:
-            logger.info(f"Starting execution of deployment {job.deployment_id}")
-            await self.deployer_service.execute(job)
+            logger.info("Starting job %s", job_id)
+            if isinstance(job, DeletionJob):
+                await self.deployer_service.execute_deletion(job)
+            else:
+                await self.deployer_service.execute(job)
             # 2. Success: remove from processing set
             await self.redis.hdel(self.settings.PROCESSING_SET, job_key)
-            logger.info(f"Deployment {job.deployment_id} completed successfully.")
+            logger.info("Job %s completed", job_id)
         except Exception as e:
-            logger.error(f"Deployment {job.deployment_id} execution failed: {e}")
-            await self.redis.hdel(self.settings.PROCESSING_SET, job_key)
+            logger.error("Job %s failed: %s", job_id, e)
 
             # Check bounded retry
             if job.retry_count < self.settings.MAX_JOB_RETRIES:
                 job.retry_count += 1
-                logger.info(f"Re-enqueuing {job.deployment_id} (retry {job.retry_count})")
+                logger.info("Re-enqueuing %s (retry %s)", job_id, job.retry_count)
                 await self.redis.rpush(
-                    self.settings.QUEUE_NAME,
+                    queue_name,
                     job.model_dump_json()
                 )
             else:
-                logger.error(f"Deployment {job.deployment_id} exceeded max retries.")
-                await self.deployer_service.mark_terminal_failed(
-                    job.deployment_id,
-                    f"Exceeded max retries: {str(e)}"
-                )
+                logger.error("Job %s exceeded max retries", job_id)
+                if isinstance(job, DeploymentJob):
+                    await self.deployer_service.mark_terminal_failed(
+                        job.deployment_id, f"Exceeded max retries: {e}"
+                    )
+            await self.redis.hdel(self.settings.PROCESSING_SET, job_key)
 
     async def recover_stuck_jobs(self) -> None:
         """
@@ -132,7 +143,12 @@ class DeploymentWorker:
                 elapsed = now - entry["timestamp"]
                 if elapsed > self.settings.JOB_TIMEOUT_SECONDS:
                     logger.warning(f"Recovering stuck job {key} (elapsed: {elapsed:.0f}s)")
+                    payload = entry["payload"]
+                    queue_name = (
+                        self.settings.DELETE_QUEUE_KEY if payload.get("action") == "delete"
+                        else self.settings.QUEUE_NAME
+                    )
+                    await self.redis.rpush(queue_name, json.dumps(payload))
                     await self.redis.hdel(self.settings.PROCESSING_SET, key)
-                    await self.redis.rpush(self.settings.QUEUE_NAME, json.dumps(entry["payload"]))
             except Exception as e:
                 logger.error(f"Failed to parse stuck job {key}: {e}")

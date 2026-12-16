@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     # Redis Queue (local redis:// or Upstash/TLS rediss://)
     REDIS_URL: str = "redis://localhost:6379/0"
     QUEUE_NAME: str = "deployments:queue"
+    DELETE_QUEUE_KEY: str = "deletions:queue"
     PROCESSING_SET: str = "deployments:processing"
     # Seconds each idle BLPOP waits before looping. On metered providers like
     # Upstash every poll is a billed command, so raise it (e.g. 25s) there.
@@ -30,6 +31,8 @@ class Settings(BaseSettings):
     JOB_TIMEOUT_SECONDS: int = 600
     HEALTHCHECK_TIMEOUT_SECONDS: int = 60
     WORKSPACE_DIR: str = "/tmp/shipyard-workspaces"
+    # Standalone jobs can seed a disposable database without a control plane.
+    ALLOW_STANDALONE_SEED: bool = False
 
     # Public deploy routing (Traefik labels + Cloudflare wildcard)
     # URLs: shipyard-<service>-<id8>.DEPLOY_DOMAIN - first-level subdomains

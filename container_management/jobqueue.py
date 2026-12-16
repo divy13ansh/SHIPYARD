@@ -49,7 +49,8 @@ def build_deployment_job(req: DeploymentRequest) -> dict[str, Any]:
 def build_deletion_job(req: DeletionRequest, job_id: str) -> dict[str, Any]:
     # Deletion has no pre-agreed shape, so it carries an explicit `action`,
     # which also lets a single-queue worker tell the two job kinds apart.
-    return {"action": "delete", "job_id": job_id, **req.model_dump(by_alias=True)}
+    exclude = {"after_delete"} if req.after_delete is None else set()
+    return {"action": "delete", "job_id": job_id, **req.model_dump(by_alias=True, exclude=exclude)}
 
 
 class JobQueue:

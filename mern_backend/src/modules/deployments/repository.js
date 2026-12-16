@@ -79,7 +79,7 @@ export async function createDeployment({ serviceId, commitSha, branch, configSna
 // status writes cannot drop the provider refs written by the trigger path.
 export async function patchDeployment(
   deploymentId,
-  { status, url, snapshotPatch, finished, containerId, imageId } = {}
+  { status, url, snapshotPatch, finished, containerId, imageId, onlyStatuses } = {}
 ) {
   const { rows } = await query(
     `UPDATE deployments SET
@@ -89,11 +89,11 @@ export async function patchDeployment(
        finished_at = CASE WHEN $6::boolean THEN NOW() ELSE finished_at END,
        container_id = COALESCE($7, container_id),
        image_id = COALESCE($8, image_id)
-     WHERE deployment_id = $1
+     WHERE deployment_id = $1 AND ($9::text[] IS NULL OR status = ANY($9))
      RETURNING ${COLS}`,
     [deploymentId, status ?? null, url ?? null,
      snapshotPatch !== undefined, JSON.stringify(snapshotPatch ?? {}), Boolean(finished),
-     containerId ?? null, imageId ?? null]
+     containerId ?? null, imageId ?? null, onlyStatuses ?? null]
   );
   return rows[0];
 }
@@ -131,19 +131,6 @@ export async function findLiveUrl(serviceId) {
     [serviceId]
   );
   return rows[0] ?? null;
-}
-
-/** Every distinct container this service still has running, for teardown. */
-export async function findServiceContainers(serviceId) {
-  const { rows } = await query(
-    `SELECT DISTINCT ON (container_id) deployment_id, container_id
-     FROM deployments
-     WHERE service_id = $1 AND container_id IS NOT NULL
-       AND status NOT IN ('failed', 'cancelled', 'rolled_back')
-     ORDER BY container_id, created_at DESC`,
-    [serviceId]
-  );
-  return rows;
 }
 
 /**

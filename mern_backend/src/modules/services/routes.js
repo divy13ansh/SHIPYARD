@@ -5,7 +5,6 @@ import { validate } from '../../middleware/validate.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { SERVICE_TYPES } from './serviceTypes.js';
 import { listServices, createService, getService, updateService, deleteService, updateServiceCanvas } from './repository.js';
-import { teardownServiceContainers } from '../deployments/service.js';
 import { consumersOfProvider, kindForProviderType } from '../links/service.js';
 import {
   isAllowedTarget, allowedTargetsForServiceType, providerChoiceOf,
@@ -157,13 +156,7 @@ router.patch('/:serviceId/canvas', validate(canvasSchema), asyncHandler(async (r
 
 router.delete('/:serviceId', asyncHandler(async (req, res) => {
   const { projectId, serviceId } = req.params;
-  // Read the service BEFORE deleting: once the row is gone (and its deployments
-  // with it, via ON DELETE CASCADE) we can no longer find the container ids.
   const service = await getService(req.userId, projectId, serviceId);
-  const teardown = await teardownServiceContainers(req.userId, serviceId, {
-    projectId,
-    serviceType: service.serviceType,
-  }).catch((e) => ({ queued: 0, error: e.code ?? 'ERROR' }));
 
   // Deleting a node leaves whatever it injected — a connection string, or its
   // own URL — sitting on the services that read it. That is the safe direction
@@ -174,10 +167,7 @@ router.delete('/:serviceId', asyncHandler(async (req, res) => {
     ? await consumersOfProvider(req.userId, projectId, serviceId).catch(() => [])
     : [];
 
-  await deleteService(req.userId, projectId, serviceId);
-
-  // 200 with a body rather than 204, so the client can see whether a container
-  // teardown was queued. A failed teardown does not fail the delete.
+  const teardown = await deleteService(req.userId, projectId, serviceId);
   res.json({ deleted: { id: serviceId }, teardown, orphanedLinks });
 }));
 

@@ -11,7 +11,7 @@
 import { loadGithubToken } from '../auth/tokens.js';
 import { github } from '../auth/github.js';
 import {
-  createAdapter, createKeylessAdapter, targetForService, isDeployable,
+  createAdapter, createKeylessAdapter, targetForService,
   DEPLOYABLE_SERVICE_TYPES,
 } from '../../integrations/index.js';
 import { isTerminalStatus as isTerminal } from '../../integrations/core/interfaces/providerAdapter.js';
@@ -32,9 +32,9 @@ import { loadEnvForDeploy } from '../envvars/repository.js';
 import { refreshUrlLinks } from '../links/service.js';
 import { query } from '../../db/pool.js';
 import {
-  getOwnedService, assertNoActiveDeployment, createDeployment, patchDeployment,
+  ACTIVE_STATUSES, getOwnedService, assertNoActiveDeployment, createDeployment, patchDeployment,
   getOwnedDeployment, listDeploymentsForService, incrementUserDeployments, serializeDeployment,
-  findRunningContainerDeployment, findServiceContainers, getDeploymentById,
+  findRunningContainerDeployment, getDeploymentById,
 } from './repository.js';
 
 /**
@@ -191,16 +191,14 @@ export async function triggerDeployment(userId, projectId, serviceId, opts = {})
     };
   }
 
-  // A container job sits on a queue until a worker claims it, so it starts as
-  // `queued`; Vercel and Render start building the moment we call them.
-  const initialStatus = target.provider === 'container' ? 'queued' : 'validating';
-
   // The row exists before any provider call, so a failure stays visible as a
   // `failed` deployment instead of vanishing.
   const row = await createDeployment({ serviceId, commitSha, branch, configSnapshot: snapshot });
 
   try {
-    await patchDeployment(row.deployment_id, { status: initialStatus });
+    if (target.provider !== 'container') {
+      await patchDeployment(row.deployment_id, { status: 'validating' });
+    }
 
     // Re-resolve any linked service URL before reading the environment.
     //
@@ -368,6 +366,7 @@ export async function triggerDeployment(userId, projectId, serviceId, opts = {})
       status: 'failed',
       snapshotPatch: { errorMessage: `${e.code ?? 'ERROR'}: ${e.message}` },
       finished: true,
+      onlyStatuses: target.provider === 'container' ? ['queued'] : undefined,
     }).catch(() => {});
     throw e;
   }
@@ -412,7 +411,6 @@ async function deployToContainer({
   const { ports, resources, healthCheck } = containerConfig(service.service_config);
 
   const updated = await patchDeployment(row.deployment_id, {
-    status: queued.status,
     snapshotPatch: {
       provider: {
         ...snapshot.provider,
@@ -592,33 +590,31 @@ export async function cancelDeployment(userId, deploymentId) {
   const providerRef = (row.config_snapshot ?? {}).provider ?? {};
 
   if (providerRef.type === 'container') {
-    // A job already on the queue cannot be pulled back off it, so this marks
-    // our row cancelled and tears down the container if one exists. A worker
-    // that has already claimed the job may still finish it; the next status
-    // callback will then be ignored for a terminal row.
-    //
-    // Resolved from the snapshot's provider, not the service's current setting:
-    // this deployment went to the container host, so its teardown must too even
-    // if the service has since been switched to Render.
-    const target = { adapter: createKeylessAdapter('container') };
-    let teardown = { skipped: 'no-container-id' };
-    if (row.container_id) {
-      teardown = await target.adapter.destroy({
-        containerId: row.container_id,
-        deploymentId: String(row.deployment_id),
-        serviceId: String(row.service_id),
+    // The compare-and-set decides whether cancellation or promotion won.
+    const cancelled = await patchDeployment(row.deployment_id, {
+      status: 'cancelled',
+      snapshotPatch: { errorMessage: 'Cancelled from ShipYard' },
+      finished: true,
+      onlyStatuses: ACTIVE_STATUSES,
+    });
+    if (!cancelled) {
+      const e = new Error('Deployment finished or was removed before it could be cancelled');
+      e.status = 409; e.code = 'DEPLOYMENT_TERMINAL'; throw e;
+    }
+    if (cancelled.container_id) {
+      const teardown = await createKeylessAdapter('container').destroy({
+        containerId: cancelled.container_id,
+        deploymentId: String(cancelled.deployment_id),
+        serviceId: String(cancelled.service_id),
         projectId: row.project_id ? String(row.project_id) : null,
         reason: 'manual',
       }).catch((e) => ({ error: `${e.code ?? 'ERROR'}: ${e.message}` }));
+      return serializeDeployment(await patchDeployment(row.deployment_id, {
+        snapshotPatch: { provider: { ...cancelled.config_snapshot.provider, teardown } },
+        onlyStatuses: ['cancelled'],
+      }) ?? cancelled);
     }
-    return serializeDeployment(await patchDeployment(row.deployment_id, {
-      status: 'cancelled',
-      snapshotPatch: {
-        errorMessage: 'Cancelled from ShipYard',
-        provider: { ...providerRef, teardown },
-      },
-      finished: true,
-    }));
+    return serializeDeployment(cancelled);
   }
 
   const adapter = await adapterForDeployment(userId, providerRef);
@@ -632,46 +628,6 @@ export async function cancelDeployment(userId, deploymentId) {
     snapshotPatch: { errorMessage: 'Cancelled from ShipYard' },
     finished: true,
   }));
-}
-
-/**
- * Queues teardown of every container a service still has running. Called when
- * the service itself is deleted — the row goes away via ON DELETE CASCADE, so
- * without this the container would keep running with nothing pointing at it.
- *
- * Best-effort and non-fatal: the user asked to delete the service, and that
- * succeeds either way. Returns what it did so the caller can report it.
- */
-export async function teardownServiceContainers(
-  userId, serviceId, { projectId, serviceType }
-) {
-  // Keyed on the service TYPE, not its current provider: only a backend ever
-  // owned a container, but one since switched to Render, Railway or Azure
-  // still owns whatever its earlier container deploys left running. Gating on
-  // the current setting would strand those. The rows decide.
-  if (!isDeployable(serviceType)) {
-    return { queued: 0, containers: [], skipped: 'not-a-deployable-service' };
-  }
-  const containers = await findServiceContainers(serviceId);
-  if (containers.length === 0) return { queued: 0, containers: [] };
-
-  const target = { adapter: createKeylessAdapter('container') };
-  const results = [];
-  for (const c of containers) {
-    try {
-      await target.adapter.destroy({
-        containerId: c.container_id,
-        deploymentId: String(c.deployment_id),
-        serviceId: String(serviceId),
-        projectId: projectId ? String(projectId) : null,
-        reason: 'service_deleted',
-      });
-      results.push({ containerId: c.container_id, queued: true });
-    } catch (e) {
-      results.push({ containerId: c.container_id, queued: false, error: e.code ?? 'ERROR' });
-    }
-  }
-  return { queued: results.filter((r) => r.queued).length, containers: results };
 }
 
 /**
@@ -707,7 +663,11 @@ export async function recordWorkerStatus(deploymentId, report) {
       ...(report.error ? { errorMessage: report.error } : {}),
     },
     finished,
+    onlyStatuses: ACTIVE_STATUSES,
   });
+  if (!updated) {
+    return { applied: false, reason: 'deployment finished or was removed before the report was applied' };
+  }
   return { applied: true, deployment: serializeDeployment(updated) };
 }
 

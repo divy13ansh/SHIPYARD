@@ -119,9 +119,11 @@ cd container_deploy
 source .venv/bin/activate
 ```
 
+For the standalone examples below, set `ALLOW_STANDALONE_SEED=true` against a disposable database. With the control plane, use the default `false` so a stale job cannot recreate a deleted deployment. The worker's `DELETE_QUEUE_KEY` must match container management's `DELETE_QUEUE_KEY`. Both default to `deletions:queue`.
+
 ### 4. Running Automated Tests (TDD)
 ```bash
-# Run all unit and integration tests (39 tests)
+# Run all unit and integration tests
 pytest -v
 ```
 
@@ -150,7 +152,7 @@ curl -X POST http://localhost:8002/internal/v1/deployments/execute \
     "deploymentId": "dep_test_101",
     "serviceId": "svc_test_202",
     "projectId": "prj_test_303",
-    "commitSha": "abc1234",
+    "commitSha": "HEAD",
     "branch": "main",
     "configSnapshot": {
       "service_id": "svc_test_202",
@@ -173,7 +175,7 @@ redis-cli RPUSH deployments:queue '{
   "deployment_id": "dep_queue_999",
   "service_id": "svc_demo",
   "project_id": "prj_demo",
-  "commit_sha": "def5678",
+  "commit_sha": "HEAD",
   "branch": "main",
   "config_snapshot": {
     "service_id": "svc_demo",
@@ -188,3 +190,11 @@ redis-cli RPUSH deployments:queue '{
 ```
 
 Inspect worker console logs to watch the background consumer pick up the job and execute through the states.
+
+### 7. Verify deployment and teardown with the full stack
+
+Start the control plane, container management, and the deployer against the same local PostgreSQL and Redis. Keep `ALLOW_STANDALONE_SEED=false`. Use a disposable project and a repository whose HTTP response identifies the revision being served.
+
+1. Pause the deployer, request a deployment for commit A, and push commit B to the same branch. Resume the deployer. The deployment history should show A and the service should return A's response.
+2. Start a replacement with a slow build. Cancel it while it is building. Repeat with a slow application startup and cancel during the health check. In both cases, wait for the worker to settle, then verify the deployment remains cancelled, its Docker container is gone, and the previous version still responds. A cancellation submitted after promotion returns HTTP 409.
+3. Delete a deployed service. In a separate disposable project, deploy two services and delete the project. Set `SERVICE_ID` and `PROJECT_ID` to the corresponding IDs. On the worker host, run `docker ps -a --filter "label=shipyard.service_id=$SERVICE_ID"` and `docker ps -a --filter "label=shipyard.project_id=$PROJECT_ID"`. Each command should show zero matching containers after the worker processes the deletion jobs.
